@@ -74,6 +74,13 @@ pub trait VideoStream: fmt::Debug + Send + Sync {
     /// Returns [`RenderError`] when the backend cannot take it.
     fn push(&self, frame: VideoFrame) -> Result<(), RenderError>;
 
+    /// Hands over a frame with its local receive time for latency measurement.
+    /// # Errors
+    /// Returns the same errors as push.
+    fn push_received(&self, frame: VideoFrame, _received: std::time::Instant) -> Result<(), RenderError> {
+        self.push(frame)
+    }
+
     /// Reports the spacing the stream is arriving at, so a backend can play at the
     /// rate a client sent rather than as fast as it can read.
     ///

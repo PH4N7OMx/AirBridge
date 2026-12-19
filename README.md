@@ -1,48 +1,68 @@
-<p align="center"><img src="assets/icons/AirBridge.png" width="112" alt="AirBridge icon"></p>
+<p align="center">
+  <img src="assets/icons/AirBridge.png" width="100" height="100" alt="AirBridge">
+</p>
 
-# AirBridge — iPhone Screen Mirroring for Windows
+<h1 align="center">AirBridge — AirPlay Receiver for Windows</h1>
 
-**Mirror your iPhone or iPad screen and audio to a Windows PC over Wi-Fi.** AirBridge is a free, open-source AirPlay receiver. Connect using the built-in **Screen Mirroring** menu — no app installation on your phone is needed.
+<p align="center">
+  Mirror your iPhone or iPad screen and audio to a Windows PC over Wi-Fi.<br>
+  Free and open source. No app to install on your phone.
+</p>
 
-**[Download for Windows](https://github.com/PH4N7OMx/AirBridge/releases)** · [Русский](docs/README.ru.md)
+<p align="center">
+  <strong><a href="https://github.com/PH4N7OMx/AirBridge/releases">Download for Windows</a></strong>
+  &nbsp; · &nbsp; <a href="docs/releases/v0.2.0.md">What’s new in v0.2.0</a>
+  &nbsp; · &nbsp; <a href="#troubleshooting">Troubleshooting</a>
+</p>
 
-**Windows 10 (1809+) / Windows 11 · x64 · Preview**
+<p align="center">
+  <img src="docs/images/airbridge-light.png" width="49%" alt="AirBridge waiting for an iPhone or iPad to start Screen Mirroring">
+  <img src="docs/images/settings-dark.png" width="49%" alt="AirBridge dark mode with automatic resolution, 60 FPS and GPU or CPU video processing">
+</p>
 
-![AirBridge for Windows](docs/images/airbridge-light.png)
+## How to mirror an iPhone or iPad to Windows
 
-## Get started
+1. On **Windows 11 or Windows 10 (1809 or later), x64**, run the [installer or portable version](https://github.com/PH4N7OMx/AirBridge/releases). For the ZIP, extract the entire folder and open `AirBridge.exe`.
+2. Connect both devices to the same local network. Your PC can use Ethernet.
+3. Open **Control Center → Screen Mirroring → AirBridge** on your iPhone or iPad.
 
-1. Download the **Setup EXE** or **Portable ZIP** from [Releases](https://github.com/PH4N7OMx/AirBridge/releases).
-2. Run the installer, or extract the entire portable ZIP and open `AirBridge.exe`. Keep the included DLLs beside it.
-3. Connect your iPhone/iPad and PC to the same local network.
-4. On your phone, open **Control Center → Screen Mirroring → AirBridge**.
+To disconnect, open **Screen Mirroring** again and tap **Stop Mirroring**.
 
-A PC connected by Ethernet also works when it shares the phone's local network.
+## Watch in a window or fullscreen
 
-## Watching and controls
+Press **P** to keep a floating video above your other windows. Drag the picture to move it, scroll to resize it, and press **Esc** to return. The window follows the video’s proportions when you rotate your phone.
 
-Use fullscreen, rotate the picture or adjust its scaling from **View**. Change resolution and the frame-rate limit (up to 60 FPS) in **Settings**, then reconnect to apply them.
-
-| Key | Action |
+| Control | Action |
 | --- | --- |
-| **F11** | Toggle fullscreen |
-| **Esc** | Leave fullscreen / close settings |
-| **R** | Rotate the picture |
+| **P** | Toggle Picture in Picture |
+| **F11** or double-click | Toggle fullscreen in the main window |
+| **R** | Rotate the picture clockwise |
+| **View → Show statistics** | See resolution, frame rate, bitrate and local processing time |
+
+## Video quality and performance
+
+Leave **Automatic resolution** on to match the display of a recognized iPhone or iPad. AirBridge accepts H.264 and HEVC video and advertises up to **60 FPS**. The device chooses the actual resolution and frame rate.
+
+**Video processing → Auto** uses hardware decoding when the GPU can pass frames directly to the renderer. You can also choose **GPU** or **CPU**. For pixel art, try **View → Unfiltered pixels**. For text and video, keep **Standard scaling**.
 
 ## Troubleshooting
 
-**AirBridge does not appear on your phone**
+<details>
+<summary><strong>AirBridge doesn’t appear in Screen Mirroring</strong></summary>
 
-Check that both devices are on the same network. Guest Wi-Fi, a VPN or device isolation can block the connection. On a trusted Private network, use **••• → Allow local network access…**, approve the Windows prompt and try again.
+Check for guest Wi-Fi, device isolation or a VPN. On a trusted private network, choose **••• → Allow on local network…**, approve the Windows prompt and reopen Screen Mirroring.
+</details>
 
-**The picture stutters or disconnects**
+<details>
+<summary><strong>Video stutters or audio falls behind</strong></summary>
 
-Lower the resolution or FPS in **Settings**, save and reconnect. If needed, try toggling GPU acceleration or HEVC.
+Try a lower frame rate or turn off automatic resolution and set a smaller size. Select **Save and reconnect**. If the problem persists, try CPU processing or turn off HEVC.
+</details>
 
-**A video is black or only sound plays**
+<details>
+<summary><strong>The screen is black but audio plays</strong></summary>
 
-Use **Control Center → Screen Mirroring** instead of an app's audio casting button. Protected video may not be displayed.
+Start mirroring from Control Center. Some apps block capture of protected video. AirBridge does not support DRM playback or direct HLS streaming.
+</details>
 
-This is a preview; compatibility and playback quality can vary by device and network. To report a problem, open an issue with your Windows/iOS versions, device model and steps to reproduce it. Review logs for personal information before attaching them.
-
-[Developer guide](source/rust/README.md) · [GPL-3.0-or-later](LICENSE) · [Third-party notices](THIRD_PARTY_NOTICES_RUST.md)
+[Report a problem](https://github.com/PH4N7OMx/AirBridge/issues) · [Build from source](source/rust/README.md) · [Contributing](CONTRIBUTING.md) · [GPL-3.0-or-later](LICENSE) · [Third-party notices](THIRD_PARTY_NOTICES_RUST.md)

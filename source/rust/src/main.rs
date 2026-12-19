@@ -1,16 +1,16 @@
 #![windows_subsystem = "windows"]
+mod gpu_video;
 mod i18n;
 mod icon;
 mod logging;
 mod media;
 mod platform;
+mod receiver;
 #[allow(dead_code)] // Retained media/codec tests; recording is not exposed by the app.
 mod recording;
 mod settings;
 mod supervisor;
-mod theme_transition;
 mod ui;
-mod ui_style;
 mod video_display;
 use std::{
     io,
@@ -65,7 +65,6 @@ fn receiver(root: PathBuf) -> Result<i32, Box<dyn std::error::Error>> {
     let headless = std::env::args().any(|a| a == "--headless");
     let model = Arc::new(Mutex::new(media::Model {
         status: "Ready — select AirBridge in Screen Mirroring".into(),
-        smooth_scaling: settings.flag("mirror_smooth_scaling", false),
         unfiltered_scaling: settings.flag("mirror_unfiltered_scaling", false),
         ..Default::default()
     }));
@@ -73,7 +72,7 @@ fn receiver(root: PathBuf) -> Result<i32, Box<dyn std::error::Error>> {
         Arc::new(rust_airplay::NullRenderer::new())
     } else {
         let mut p = media::Playback::new(model.clone());
-        p.hardware = settings.flag("mirror_hwaccel", true);
+        p.video_mode = settings.video_mode();
         Arc::new(p)
     };
     let mut config = rust_airplay::Config::new(settings.name(), seed, playback);
@@ -98,16 +97,27 @@ fn receiver(root: PathBuf) -> Result<i32, Box<dyn std::error::Error>> {
             },
     );
     let (width, height) = settings.resolution();
+    if settings.auto_resolution() {
+        config.native_side = Some(settings::native_side);
+    }
     config.display.width = width.into();
     config.display.height = height.into();
-    config.display.max_fps = settings.number("max_fps", 60, 1, 60).into();
-    config.display.refresh_rate = settings.number("refresh_rate", 60, 24, 240) as f64;
+    config.display.max_fps = settings.max_fps().into();
+    config.display.refresh_rate = settings
+        .number("refresh_rate", 60, 24, 60)
+        .max(settings.max_fps()) as f64;
+    log::info!(
+        "AirPlay display {width}x{height} maxFPS={} refresh_hz={}",
+        config.display.max_fps,
+        config.display.refresh_rate
+    );
     let preview_stop = Arc::new(AtomicBool::new(false));
     let preview = if let Some(path) = option("--preview-fixture") {
         config.advertise = false;
         config.bind = "127.0.0.1".parse()?;
         config.port = 0;
         let renderer = config.renderer.clone();
+        let preview_model = model.clone();
         let stop = preview_stop.clone();
         Some(std::thread::spawn(move || {
             let result = (|| -> Result<(), Box<dyn std::error::Error>> {
@@ -123,6 +133,12 @@ fn receiver(root: PathBuf) -> Result<i32, Box<dyn std::error::Error>> {
                     ffmpeg_next::codec::Id::HEVC => rust_airplay::VideoCodec::H265,
                     _ => return Err("Preview expects Annex-B H.264/HEVC fixture".into()),
                 };
+                while !media::lock(&preview_model).graphics_ready {
+                    if stop.load(Ordering::Acquire) {
+                        return Ok(());
+                    }
+                    std::thread::sleep(Duration::from_millis(5));
+                }
                 let stream = renderer.open_video(rust_airplay::VideoConfig {
                     width: None,
                     height: None,
@@ -148,6 +164,7 @@ fn receiver(root: PathBuf) -> Result<i32, Box<dyn std::error::Error>> {
             if let Err(e) = result {
                 log::error!("fixture preview failed: {e}");
                 RECEIVER_FAILED.store(true, Ordering::Release);
+                receiver::wake();
             }
         }))
     } else {
@@ -158,12 +175,16 @@ fn receiver(root: PathBuf) -> Result<i32, Box<dyn std::error::Error>> {
         move |bytes| {
             let text = rust_airplay::media::dmap::text(bytes);
             media::lock(&model).metadata = text;
+            receiver::wake();
         }
     }));
     config.on_artwork = Some(Arc::new({
         let model = model.clone();
         move |mime, bytes| match media::artwork(mime, bytes) {
-            Ok(p) => media::lock(&model).artwork = Some(Arc::new(p)),
+            Ok(p) => {
+                media::lock(&model).artwork = Some(Arc::new(p));
+                receiver::wake();
+            }
             Err(e) => log::warn!("artwork rejected: {e}"),
         }
     }));
@@ -193,6 +214,7 @@ fn receiver(root: PathBuf) -> Result<i32, Box<dyn std::error::Error>> {
         if let Err(e) = &result {
             log::error!("receiver failed: {e}");
             RECEIVER_FAILED.store(true, Ordering::Release);
+            receiver::wake();
         }
         result
     };
@@ -201,7 +223,7 @@ fn receiver(root: PathBuf) -> Result<i32, Box<dyn std::error::Error>> {
         return Ok(0);
     }
     let worker = std::thread::spawn(work);
-    let result = ui::receiver(model, settings);
+    let result = receiver::run(model, settings);
     preview_stop.store(true, Ordering::Release);
     if let Some(preview) = preview {
         let _ = preview.join();
@@ -224,6 +246,7 @@ fn run() -> Result<i32, Box<dyn std::error::Error>> {
     std::panic::set_hook(Box::new(|p| {
         log::error!("panic: {p}");
         RECEIVER_FAILED.store(true, Ordering::Release);
+        receiver::wake();
     }));
     if is_receiver {
         return receiver(root);

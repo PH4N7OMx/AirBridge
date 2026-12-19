@@ -283,11 +283,11 @@ impl MirrorTask {
                                 );
                             }
                         }
-                        if let Err(error) = video.push(crate::VideoFrame {
+                        if let Err(error) = video.push_received(crate::VideoFrame {
                             data,
                             timestamp,
                             keyframe: idr,
-                        }) {
+                        }, started + std::time::Duration::from_nanos(received)) {
                             log::warn!("rust-airplay: the renderer refused a frame: {error}");
                             break;
                         }

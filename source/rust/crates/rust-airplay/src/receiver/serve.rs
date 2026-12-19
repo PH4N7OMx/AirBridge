@@ -396,6 +396,7 @@ where
                 RouteHandlers::with_pairing(identity.clone(), Arc::clone(&handlers_state));
             // The ports this run actually listens on, so a client is told where
             // to send instead of guessing.
+            handlers.native_side = config.native_side;
             handlers.set_setup_ports(setup_ports);
             handlers.set_client_policy(client_policy.clone());
             handlers.set_debug_body(config.debug_setup_body);

@@ -1,12 +1,12 @@
 [package]
 name = "airbridge"
-version = "0.1.0"
+version = "0.2.0"
 edition = "2024"
 license = "GPL-3.0-or-later"
 description = "Native Windows AirPlay receiver in Rust"
 
 [workspace]
-members = ["crates/rust-airplay"]
+members = ["crates/rust-airplay", "crates/rust-glass"]
 resolver = "3"
 
 [[bin]]
@@ -14,7 +14,9 @@ name = "AirBridge"
 path = "src/main.rs"
 
 [dependencies]
+windows = { version = "0.62.2", features = ["Win32_Graphics_Direct3D11", "Win32_Graphics_Direct3D12", "Win32_Graphics_Dxgi_Common", "Win32_Security"] }
 rust-airplay = { path = "crates/rust-airplay" }
+rust-glass = { path = "crates/rust-glass" }
 tokio = { version = "1", features = ["rt-multi-thread", "sync", "time", "net", "macros"] }
 ffmpeg-next = { version = "9", default-features = false, features = ["codec", "format", "software-scaling", "software-resampling"] }
 cpal = "0.17"

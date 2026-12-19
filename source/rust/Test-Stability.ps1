@@ -11,6 +11,19 @@ public static class RustStabilityNative {
  [DllImport("kernel32.dll")] public static extern bool CloseHandle(IntPtr handle);
  [DllImport("user32.dll",CharSet=CharSet.Unicode,EntryPoint="FindWindowW")] public static extern IntPtr FindWindow(string className,string title);
  [DllImport("user32.dll")] public static extern bool PostMessage(IntPtr hwnd,uint msg,UIntPtr wParam,IntPtr lParam);
+ [DllImport("user32.dll",CharSet=CharSet.Unicode,EntryPoint="FindWindowExW")] public static extern IntPtr FindWindowEx(IntPtr parent,IntPtr after,string className,string title);
+ [DllImport("user32.dll")] public static extern uint GetWindowThreadProcessId(IntPtr hwnd,out int pid);
+ [DllImport("user32.dll")] public static extern bool IsWindowVisible(IntPtr hwnd);
+ // The receiver's own window. winit also owns a visible helper window, so
+ // Process.MainWindowHandle may name that one before the receiver window exists.
+ public static IntPtr ReceiverWindow(int processId) {
+  IntPtr h=IntPtr.Zero;
+  while((h=FindWindowEx(IntPtr.Zero,h,"AirBridge.Rust.Receiver",null))!=IntPtr.Zero){
+   int owner;GetWindowThreadProcessId(h,out owner);
+   if(owner==processId && IsWindowVisible(h)){return h;}
+  }
+  return IntPtr.Zero;
+ }
 }
 '@
 function Wait-Receiver([int]$Parent,[int]$Previous=0,[int]$Seconds=15) {
@@ -19,7 +32,7 @@ function Wait-Receiver([int]$Parent,[int]$Previous=0,[int]$Seconds=15) {
   $info=Get-CimInstance Win32_Process -Filter "Name='AirBridge.exe' AND ParentProcessId=$Parent" | Where-Object ExecutablePath -eq $exe
   foreach($item in $info) {
    $p=Get-Process -Id $item.ProcessId -ErrorAction SilentlyContinue
-   if($p -and $p.Id -ne $Previous -and $p.MainWindowHandle -ne 0){return $p}
+   if($p -and $p.Id -ne $Previous -and [RustStabilityNative]::ReceiverWindow($p.Id) -ne [IntPtr]::Zero){return $p}
   }
   Start-Sleep -Milliseconds 150
  } while([DateTime]::UtcNow -lt $until)
@@ -61,7 +74,7 @@ try {
  $supervisor=Start-Process -FilePath $exe -WindowStyle Hidden -PassThru
  $receiver=Wait-Receiver $supervisor.Id
  'PASS: restart after supervisor crash releases the instance guard'
- $null=$receiver.CloseMainWindow()
+ $null=[RustStabilityNative]::PostMessage([RustStabilityNative]::ReceiverWindow($receiver.Id),0x10,[UIntPtr]::Zero,[IntPtr]::Zero)
  if(-not $receiver.WaitForExit(10000)){throw 'Normal receiver close failed'}
  if(-not $supervisor.WaitForExit(5000)){throw 'Supervisor restarted a normally closed receiver'}
  'PASS: normal close exits both processes without restart'

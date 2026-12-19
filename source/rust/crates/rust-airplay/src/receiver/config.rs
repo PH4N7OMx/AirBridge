@@ -133,6 +133,8 @@ pub struct Config {
     /// matches, so this is how a receiver asks for a smaller picture or a lower frame
     /// rate without touching the stream afterwards.
     pub display: crate::server::Display,
+    /// Optional per-connection display bound, resolved from the model sent in SETUP.
+    pub native_side: Option<fn(&str) -> Option<u64>>,
     /// Called with the one-time PIN a client is asked for, as it is drawn.
     ///
     /// The PIN is the one thing a receiver must show a person, and the library cannot print:
@@ -228,6 +230,7 @@ impl Config {
             client_policy: crate::server::ClientPolicy::default(),
             features: None,
             display: crate::server::Display::default(),
+            native_side: None,
             on_pin: None,
             on_artwork: None,
             on_metadata: None,

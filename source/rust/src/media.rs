@@ -1,3 +1,4 @@
+use crate::settings::VideoMode;
 use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
 use ffmpeg_next as ff;
 use rust_airplay::{
@@ -19,25 +20,42 @@ pub fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
 fn fail(e: impl fmt::Display) -> RenderError {
     RenderError::Failed(e.to_string())
 }
+/// RGBA pixels, row by row, rotated clockwise by `rotation` degrees.
 #[derive(Debug)]
 pub struct Picture {
+    pub gpu: Option<crate::gpu_video::Surface>,
     pub width: u32,
     pub height: u32,
     pub pixels: Vec<u8>,
+    pub rotation: u32,
+}
+impl AsRef<[u8]> for Picture {
+    fn as_ref(&self) -> &[u8] {
+        &self.pixels
+    }
 }
 #[derive(Debug, Default)]
 pub struct Model {
     pub picture: Option<Arc<Picture>>,
+    pub adapter_index: Option<u32>,
+    pub graphics_ready: bool,
+    pub gpu_path: bool,
+    pub received: Option<std::time::Instant>,
     pub artwork: Option<Arc<Picture>>,
     pub frames: u64,
     pub decoded_frames: u64,
+    pub video_bytes: u64,
+    pub source_size: (u32, u32),
     pub audio_frames: u64,
+    /// An audio stream is open. The frame counters only ever grow, so they
+    /// cannot tell whether something is playing now.
+    pub audio_active: bool,
     pub status: String,
     pub metadata: String,
     pub generation: u64,
     pub rotation: u32,
     pub display_size: (u32, u32),
-    pub smooth_scaling: bool,
+    pub display: std::sync::Weak<crate::video_display::Mailbox>,
     pub unfiltered_scaling: bool,
     pub recorder: Option<Arc<crate::recording::Recorder>>,
 }
@@ -46,8 +64,9 @@ pub struct Playback {
     pub model: Arc<Mutex<Model>>,
     gain: Arc<AtomicU32>,
     video_generation: AtomicU64,
+    next_audio: AtomicU64,
     audio_generation: Arc<AtomicU64>,
-    pub hardware: bool,
+    pub video_mode: VideoMode,
 }
 impl Playback {
     pub fn new(model: Arc<Mutex<Model>>) -> Self {
@@ -55,8 +74,9 @@ impl Playback {
             model,
             gain: Arc::new(AtomicU32::new(1f32.to_bits())),
             video_generation: AtomicU64::new(0),
+            next_audio: AtomicU64::new(0),
             audio_generation: Arc::new(AtomicU64::new(0)),
-            hardware: true,
+            video_mode: VideoMode::Auto,
         }
     }
 }
@@ -70,19 +90,35 @@ impl Renderer for Playback {
         let codec = ff::decoder::find(id).ok_or_else(|| fail("Video decoder missing"))?;
         let mut context = ff::codec::Context::new_with_codec(codec);
         unsafe {
-            (*context.as_mut_ptr()).max_pixels = 32 * 1024 * 1024;
+            (*context.as_mut_ptr()).max_pixels = crate::settings::MAX_VIDEO_PIXELS as i64;
         }
         context.set_threading(ff::codec::threading::Config {
             kind: ff::codec::threading::Type::Slice,
             count: 2,
         });
-        if self.hardware {
+        let hardware = match self.video_mode {
+            VideoMode::Auto => {
+                let m = lock(&self.model);
+                m.gpu_path && !m.unfiltered_scaling && m.rotation == 0 && m.recorder.is_none()
+            }
+            VideoMode::Gpu => true,
+            VideoMode::Cpu => false,
+        };
+        log::info!(
+            "video processing {:?}, requesting {}",
+            self.video_mode,
+            if hardware { "D3D11VA" } else { "CPU" }
+        );
+        if hardware {
             unsafe {
                 let mut device = std::ptr::null_mut();
+                let index = lock(&self.model)
+                    .adapter_index
+                    .map(|n| std::ffi::CString::new(n.to_string()).unwrap());
                 let result = ff::ffi::av_hwdevice_ctx_create(
                     &mut device,
                     ff::ffi::AVHWDeviceType::AV_HWDEVICE_TYPE_D3D11VA,
-                    std::ptr::null(),
+                    index.as_ref().map_or(std::ptr::null(), |s| s.as_ptr()),
                     std::ptr::null_mut(),
                     0,
                 );
@@ -99,6 +135,9 @@ impl Renderer for Playback {
         let generation = self.video_generation.fetch_add(1, Ordering::Relaxed) + 1;
         {
             let mut m = lock(&self.model);
+            if generation < m.generation {
+                return Err(fail("Video stream superseded during startup"));
+            }
             m.generation = generation;
             m.picture = None;
             m.status = format!("Receiving {} video", cfg.codec.name());
@@ -110,6 +149,7 @@ impl Renderer for Playback {
         Ok(Box::new(Video {
             state: Mutex::new(VideoState {
                 decoder,
+                clock: std::time::Instant::now(),
                 closed: false,
             }),
             display: crate::video_display::Display::new(self.model.clone(), generation),
@@ -157,7 +197,7 @@ impl Renderer for Playback {
         if output.channels > 8 {
             return Err(fail("Audio output has too many channels"));
         }
-        let generation = self.audio_generation.fetch_add(1, Ordering::AcqRel) + 1;
+        let generation = self.next_audio.fetch_add(1, Ordering::Relaxed) + 1;
         let queue = Arc::new(Mutex::new(AudioQueue::new(
             output.sample_rate,
             output.channels,
@@ -190,6 +230,19 @@ impl Renderer for Playback {
             other => return Err(fail(format!("Unsupported output format: {other}"))),
         }?;
         stream.play().map_err(fail)?;
+        // Keep the previous stream audible if building or starting its replacement fails.
+        {
+            let mut m = lock(&self.model);
+            if self
+                .audio_generation
+                .fetch_max(generation, Ordering::AcqRel)
+                > generation
+            {
+                return Err(fail("Audio stream superseded during startup"));
+            }
+            m.audio_active = true;
+        }
+        crate::receiver::wake();
         let rate = output.sample_rate;
         log::info!(
             "audio opened {:?} {}Hz {}ch, output {}Hz {}ch generation={generation}",
@@ -222,6 +275,7 @@ impl Renderer for Playback {
 }
 
 struct VideoState {
+    clock: std::time::Instant,
     decoder: ff::decoder::Video,
     closed: bool,
 }
@@ -251,12 +305,26 @@ impl Video {
                 || h == 0
                 || w > 8192
                 || h > 8192
-                || u64::from(w) * u64::from(h) > 32 * 1024 * 1024
+                || u64::from(w) * u64::from(h) > crate::settings::MAX_VIDEO_PIXELS
             {
                 return Err(fail("Video dimensions exceed safe limit"));
             }
-            lock(&self.model).decoded_frames += 1;
-            self.display.push(decoded);
+            {
+                let mut m = lock(&self.model);
+                if m.generation != self.generation {
+                    return Ok(());
+                }
+                m.decoded_frames += 1;
+                m.source_size = (w, h);
+            }
+            let received = decoded.pts().map(|ns| {
+                if ns < 0 {
+                    state.clock - std::time::Duration::from_nanos(ns.unsigned_abs())
+                } else {
+                    state.clock + std::time::Duration::from_nanos(ns as u64)
+                }
+            });
+            self.display.push_timed(decoded, received);
             decoded = ff::frame::Video::empty();
         }
         Ok(())
@@ -279,9 +347,13 @@ unsafe extern "C" fn hardware_format(
 }
 impl VideoStream for Video {
     fn push(&self, frame: VideoFrame) -> Result<(), RenderError> {
-        if lock(&self.model).generation != self.generation {
-            return Ok(());
-        }
+        self.push_received(frame, std::time::Instant::now())
+    }
+    fn push_received(
+        &self,
+        frame: VideoFrame,
+        received: std::time::Instant,
+    ) -> Result<(), RenderError> {
         if frame.data.len() > 16 * 1024 * 1024 {
             return Err(fail("Oversized video packet"));
         }
@@ -289,7 +361,21 @@ impl VideoStream for Video {
         if s.closed {
             return Ok(());
         }
-        let packet = ff::Packet::copy(&frame.data); // FFmpeg-owned padded copy; never borrow unpadded network bytes.
+        {
+            let mut m = lock(&self.model);
+            if m.generation != self.generation {
+                return Ok(());
+            }
+            m.video_bytes += frame.data.len() as u64;
+        }
+        let mut packet = ff::Packet::copy(&frame.data);
+        // Local monotonic PTS follows the correct picture even across decoder reordering.
+        let ns = if received < s.clock {
+            -((s.clock - received).as_nanos() as i64)
+        } else {
+            (received - s.clock).as_nanos() as i64
+        };
+        packet.set_pts(Some(ns));
         match s.decoder.send_packet(&packet) {
             Err(ff::Error::Other { errno: 11 }) => {
                 self.drain(&mut s)?;
@@ -313,6 +399,7 @@ impl VideoStream for Video {
         if m.generation == self.generation {
             m.picture = None;
             m.status = "Ready — select AirBridge in Screen Mirroring".into();
+            crate::receiver::wake();
         }
         Ok(())
     }
@@ -376,7 +463,12 @@ impl Audio {
                     .map_err(fail)?,
                 );
             }
-            let pcm = resample_audio(state.resampler.as_mut().unwrap(), &decoded).map_err(fail)?;
+            let resampler = state.resampler.as_mut().unwrap();
+            let correction = lock(&state.queue).correction(state.output.sample_rate);
+            if let Some((delta, distance)) = correction {
+                compensate(resampler, delta, distance);
+            }
+            let pcm = resample_audio(resampler, &decoded).map_err(fail)?;
             let samples = pcm.samples() * state.output.channels as usize;
             let bytes = &pcm.data(0)[..samples * 4];
             let values = bytes
@@ -384,26 +476,27 @@ impl Audio {
                 .0
                 .iter()
                 .map(|b| f32::from_ne_bytes(*b));
-            {
+            let progress = {
                 let mut queue = lock(&state.queue);
                 queue.push(values);
                 state.frames += 1;
-                if state.frames == 1 || state.frames.is_multiple_of(1000) {
-                    let delay = state
-                        .resampler
-                        .as_ref()
-                        .and_then(|s| s.delay())
-                        .map_or(0, |d| d.output);
-                    log::info!(
-                        "audio progress decoded={} buffered_ms={} resampler_samples={delay} underruns={} skipped_samples={}",
-                        state.frames,
-                        queue.samples.len() * 1000
-                            / state.output.channels as usize
-                            / state.output.sample_rate as usize,
-                        queue.underruns,
-                        queue.skipped
-                    );
-                }
+                (state.frames == 1 || state.frames.is_multiple_of(1000))
+                    .then(|| (queue.samples.len(), queue.underruns, queue.skipped))
+            };
+            // Log after the queue is released: the output callback waits for it.
+            if let Some((buffered, underruns, skipped)) = progress {
+                let delay = state
+                    .resampler
+                    .as_ref()
+                    .and_then(|s| s.delay())
+                    .map_or(0, |d| d.output);
+                log::info!(
+                    "audio progress decoded={} buffered_ms={} resampler_samples={delay} underruns={underruns} skipped_samples={skipped}",
+                    state.frames,
+                    buffered * 1000
+                        / state.output.channels as usize
+                        / state.output.sample_rate as usize,
+                );
             }
             lock(&self.model).audio_frames += 1;
         }
@@ -442,7 +535,19 @@ impl AudioStream for Audio {
     }
     fn close(&self) -> Result<(), RenderError> {
         let mut s = lock(&self.state);
-        s.closed = true;
+        if std::mem::replace(&mut s.closed, true) {
+            return Ok(());
+        }
+        let mut m = lock(&self.model);
+        if self.active_generation.load(Ordering::Acquire) == self.generation {
+            // Cover art and track names belong to this session; a stale
+            // cover would otherwise stay on screen after the phone stops.
+            m.audio_active = false;
+            m.artwork = None;
+            m.metadata.clear();
+        }
+        drop(m);
+        crate::receiver::wake();
         lock(&s.queue).clear();
         s._device.pause().map_err(fail)
     }
@@ -467,16 +572,13 @@ fn audio_device<T: cpal::SizedSample + cpal::FromSample<f32>>(
             move |output: &mut [T], _| {
                 let level = f32::from_bits(gain.load(Ordering::Relaxed));
                 let current = active.load(Ordering::Acquire) == generation;
-                let mut queue = queue.try_lock().ok();
-                if let Some(q) = queue.as_mut() {
-                    q.prepare();
-                }
+                // The decoder holds the queue only while it appends samples.
+                // Skipping the buffer when it is busy played a whole period of
+                // silence and left those samples to pile up as latency.
+                let mut queue = lock(&queue);
+                queue.prepare();
                 for sample in output {
-                    let value = if current {
-                        queue.as_mut().map_or(0.0, |q| q.next())
-                    } else {
-                        0.0
-                    };
+                    let value = if current { queue.next() } else { 0.0 };
                     *sample = T::from_sample((value * level).clamp(-1.0, 1.0));
                 }
             },
@@ -507,7 +609,16 @@ fn resample_audio(
     Ok(pcm)
 }
 
+fn compensate(resampler: &mut ff::software::resampling::Context, delta: i32, distance: i32) {
+    // Negative compensation consumes the excess gradually instead of cutting PCM.
+    let result = unsafe { ff::ffi::swr_set_compensation(resampler.as_mut_ptr(), delta, distance) };
+    if result < 0 {
+        log::warn!("audio compensation failed: {result}");
+    }
+}
+
 struct AudioQueue {
+    high_water_packets: u32,
     samples: VecDeque<f32>,
     playing: bool,
     preroll: usize,
@@ -520,14 +631,30 @@ impl AudioQueue {
     fn new(rate: u32, channels: u16) -> Self {
         let channels = channels as usize;
         Self {
+            high_water_packets: 0,
             samples: VecDeque::with_capacity(rate as usize * channels / 5),
             playing: false,
-            preroll: (rate as usize * 40 / 1000).max(1) * channels,
-            limit: (rate as usize * 120 / 1000).max(1) * channels,
+            preroll: (rate as usize * 25 / 1000).max(1) * channels,
+            limit: (rate as usize * 90 / 1000).max(1) * channels,
             channels,
             underruns: 0,
             skipped: 0,
         }
+    }
+    // Check *before* appending the next packet. Ignore brief network bursts.
+    fn correction(&mut self, rate: u32) -> Option<(i32, i32)> {
+        if !self.playing || self.samples.len() <= self.preroll {
+            self.high_water_packets = 0;
+            return None;
+        }
+        self.high_water_packets += 1;
+        if self.high_water_packets < 10 {
+            return None;
+        }
+        self.high_water_packets = 0;
+        let excess = (self.samples.len() - self.preroll) / self.channels;
+        let distance = (rate / 10) as i32;
+        Some((-(excess as i32).min(distance / 200), distance))
     }
     fn push(&mut self, values: impl Iterator<Item = f32>) {
         self.samples.extend(values);
@@ -554,6 +681,7 @@ impl AudioQueue {
         })
     }
     fn clear(&mut self) {
+        self.high_water_packets = 0;
         self.samples.clear();
         self.playing = false;
     }
@@ -596,6 +724,12 @@ fn alac_config(rate: u32, channels: u8, spf: u16) -> Vec<u8> {
 }
 
 pub fn artwork(mime: &str, bytes: &[u8]) -> Result<Picture, RenderError> {
+    decode_image(mime, bytes, None)
+}
+
+/// Decodes a PNG or JPEG into RGBA, scaled down to fit `fit` pixels square
+/// when it is larger.
+pub fn decode_image(mime: &str, bytes: &[u8], fit: Option<u32>) -> Result<Picture, RenderError> {
     if bytes.len() > 8 * 1024 * 1024 {
         return Err(fail("Artwork exceeds 8 MiB"));
     }
@@ -618,15 +752,26 @@ pub fn artwork(mime: &str, bytes: &[u8]) -> Result<Picture, RenderError> {
     if frame.width() == 0 || frame.height() == 0 || frame.width() > 4096 || frame.height() > 4096 {
         return Err(fail("Artwork dimensions exceed safe limit"));
     }
-    let (width, height) = (frame.width(), frame.height());
+    let (source_width, source_height) = (frame.width(), frame.height());
+    let (width, height) = fit.map_or((source_width, source_height), |side| {
+        let scale = (side as f64 / source_width.max(source_height) as f64).min(1.0);
+        (
+            ((source_width as f64 * scale).round() as u32).max(1),
+            ((source_height as f64 * scale).round() as u32).max(1),
+        )
+    });
     let mut scaler = ff::software::scaling::Context::get(
         frame.format(),
+        source_width,
+        source_height,
+        ff::format::Pixel::RGBA,
         width,
         height,
-        ff::format::Pixel::BGRA,
-        width,
-        height,
-        ff::software::scaling::Flags::BILINEAR,
+        if (width, height) == (source_width, source_height) {
+            ff::software::scaling::Flags::BILINEAR
+        } else {
+            ff::software::scaling::Flags::LANCZOS | ff::software::scaling::Flags::ACCURATE_RND
+        },
     )
     .map_err(fail)?;
     let mut bgra = ff::frame::Video::empty();
@@ -636,10 +781,42 @@ pub fn artwork(mime: &str, bytes: &[u8]) -> Result<Picture, RenderError> {
         pixels.extend_from_slice(&row[..width as usize * 4]);
     }
     Ok(Picture {
+        gpu: None,
         width,
         height,
         pixels,
+        rotation: 0,
     })
+}
+
+/// Turns a picture clockwise by `degrees` (90, 180 or 270).
+pub fn rotate(p: &Picture, degrees: u32) -> Picture {
+    let degrees = degrees % 360;
+    let (w, h) = if degrees == 180 {
+        (p.width, p.height)
+    } else {
+        (p.height, p.width)
+    };
+    let mut pixels = vec![0; p.pixels.len()];
+    for y in 0..p.height {
+        for x in 0..p.width {
+            let (dx, dy) = match degrees {
+                90 => (p.height - 1 - y, x),
+                180 => (p.width - 1 - x, p.height - 1 - y),
+                _ => (y, p.width - 1 - x),
+            };
+            let src = ((y * p.width + x) * 4) as usize;
+            let dst = ((dy * w + dx) * 4) as usize;
+            pixels[dst..dst + 4].copy_from_slice(&p.pixels[src..src + 4]);
+        }
+    }
+    Picture {
+        gpu: None,
+        width: w,
+        height: h,
+        pixels,
+        rotation: (p.rotation + degrees) % 360,
+    }
 }
 
 #[cfg(test)]
@@ -675,6 +852,42 @@ mod tests {
         }
     }
     #[test]
+    fn sustained_audio_backlog_drains_without_dropping_packets() {
+        ff::init().unwrap();
+        let fmt = ff::format::Sample::F32(ff::format::sample::Type::Packed);
+        let mut swr = ff::software::resampling::Context::get(
+            fmt,
+            ff::ChannelLayout::STEREO,
+            48000,
+            fmt,
+            ff::ChannelLayout::STEREO,
+            48000,
+        )
+        .unwrap();
+        let mut frame = ff::frame::Audio::new(fmt, 480, ff::ChannelLayout::STEREO);
+        frame.set_rate(48000);
+        frame.data_mut(0).fill(0);
+        let mut q = AudioQueue::new(48000, 2);
+        q.push(std::iter::repeat_n(0.0, 5760));
+        q.prepare();
+        for _ in 0..900 {
+            if let Some((delta, distance)) = q.correction(48000) {
+                compensate(&mut swr, delta, distance);
+            }
+            let n = resample_audio(&mut swr, &frame).unwrap().samples();
+            q.push(std::iter::repeat_n(0.0, n * 2));
+            for _ in 0..960 {
+                q.next();
+            }
+        }
+        assert!(
+            (2200..=2500).contains(&q.samples.len()),
+            "{}",
+            q.samples.len()
+        );
+        assert_eq!((q.underruns, q.skipped), (0, 0));
+    }
+    #[test]
     fn audio_jitter_preroll_and_overflow_preserve_stereo() {
         let mut queue = AudioQueue::new(48000, 2);
         let stereo = |frames| (0..frames).flat_map(|_| [0.25, -0.25]);
@@ -691,10 +904,10 @@ mod tests {
         queue.push(stereo(10000));
         assert_eq!(
             queue.samples.len(),
-            3840,
-            "overflow returns to 40ms latency"
+            2400,
+            "overflow returns to 25ms latency"
         );
-        for _ in 0..1920 {
+        for _ in 0..1200 {
             assert_eq!(queue.next(), 0.25);
             assert_eq!(queue.next(), -0.25);
         }
@@ -727,7 +940,7 @@ mod tests {
         ff::init().unwrap();
         let model = Arc::new(Mutex::new(Model::default()));
         let mut renderer = Playback::new(model.clone());
-        renderer.hardware = false;
+        renderer.video_mode = VideoMode::Cpu;
         for (file, codec) in [
             ("test.h264", VideoCodec::H264),
             ("test.hevc", VideoCodec::H265),
@@ -789,8 +1002,7 @@ mod tests {
                 }
                 let config = unsafe { &*config };
                 modern_backend |= config.pix_fmt == ff::ffi::AVPixelFormat::AV_PIX_FMT_D3D11
-                    && config.device_type
-                        == ff::ffi::AVHWDeviceType::AV_HWDEVICE_TYPE_D3D11VA;
+                    && config.device_type == ff::ffi::AVHWDeviceType::AV_HWDEVICE_TYPE_D3D11VA;
             }
             assert!(modern_backend, "{id:?} lacks the D3D11 frame backend");
         }
@@ -864,5 +1076,20 @@ mod tests {
         assert_eq!((p.width, p.height, p.pixels.len()), (64, 96, 64 * 96 * 4));
         assert!(artwork("image/png", b"invalid").is_err());
         assert!(artwork("application/octet-stream", &image).is_err());
+    }
+    #[test]
+    fn rotations_preserve_all_pixels() {
+        let p = Picture {
+            gpu: None,
+            width: 2,
+            height: 3,
+            pixels: (0..24).collect(),
+            rotation: 0,
+        };
+        let once = rotate(&p, 90);
+        assert_eq!((once.width, once.height, once.rotation), (3, 2, 90));
+        let p = rotate(&rotate(&rotate(&once, 90), 90), 90);
+        assert_eq!((p.width, p.height, p.rotation), (2, 3, 0));
+        assert_eq!(p.pixels, (0..24).collect::<Vec<_>>());
     }
 }

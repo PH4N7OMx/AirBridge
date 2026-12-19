@@ -14,7 +14,7 @@ function Assert-NoLocalIdentity([string]$path) {
         foreach ($variant in @($marker,$marker.Replace('\','/'))) {
             if ($text.IndexOf($variant,[StringComparison]::OrdinalIgnoreCase) -ge 0 -or
                 $wide.IndexOf($variant,[StringComparison]::OrdinalIgnoreCase) -ge 0) {
-                throw "Local build-machine data detected in $([IO.Path]::GetFileName($path)). Rebuild with source/rust/build.ps1 or remove personal data before packaging."
+                throw "Local build-machine data detected in $([IO.Path]::GetFileName($path)). Rebuild with source/build.ps1 or remove personal data before packaging."
             }
         }
     }
@@ -60,27 +60,26 @@ foreach ($directory in @('assets','docs','scripts','.github','source/rust/src','
 }
 Get-ChildItem -LiteralPath "$root/source/rust" -File | ForEach-Object { Copy-SourceFile $_ }
 # Include the exact Rust dependency sources with the source release, not the runtime.
-$rustVendor = Join-Path $root 'source/rust/tools/release-rust-sources'
+$rustVendor = Join-Path $source 'source/rust/vendor/cargo'
+New-Item -ItemType Directory -Force $rustVendor | Out-Null
 Push-Location "$root/source/rust"
 try {
     & cargo vendor --locked --versioned-dirs $rustVendor 1> "$root/source/rust/tools/cargo-vendor-config.txt" 2> "$root/source/rust/tools/cargo-vendor.log"
     if ($LASTEXITCODE -ne 0) { throw 'Could not prepare corresponding Rust dependency sources' }
 } finally { Pop-Location }
 New-Item -ItemType Directory -Force "$source/source/rust/vendor","$source/source/rust/.cargo" | Out-Null
-Copy-Item -LiteralPath $rustVendor -Destination "$source/source/rust/vendor/cargo" -Recurse
 $cargoConfig = @'
 [source.crates-io]
 replace-with = "vendored-sources"
 [source.vendored-sources]
 directory = "vendor/cargo"
 '@
-[IO.File]::WriteAllText("$source/source/rust/.cargo/config.toml",$cargoConfig)
+$buildConfig = Get-Content -Raw -LiteralPath "$root/source/rust/.cargo/config.toml"
+[IO.File]::WriteAllText("$source/source/rust/.cargo/config.toml", "$buildConfig`n$cargoConfig")
 $sourceArchive = Join-Path $dist "AirBridge-$version-source.zip"
-# Some published Cargo archives use pre-1980 timestamps, outside ZIP's DOS range.
-# Normalize only the snapshot metadata; dependency contents/checksums stay intact.
-Get-ChildItem -LiteralPath $source -File -Recurse | Where-Object { $_.LastWriteTime.Year -lt 1980 } |
-    ForEach-Object { $_.LastWriteTime = [datetime]'1980-01-01' }
-Compress-Archive -LiteralPath $source -DestinationPath $sourceArchive -Force
+# Include dotfiles and preserve the top-level source directory.
+[IO.Compression.ZipFile]::CreateFromDirectory($source,"$stage/source.zip",[IO.Compression.CompressionLevel]::Fastest,$true)
+Move-Item -LiteralPath "$stage/source.zip" -Destination $sourceArchive -Force
 
 $codecSource = Join-Path $stage "AirBridge-$version-codec-sources"
 New-Item -ItemType Directory -Force "$codecSource/sources" | Out-Null
@@ -130,23 +129,17 @@ $binaryVersion = (Get-Item -LiteralPath "$runtime/AirBridge.exe").VersionInfo.Pr
 if ($binaryVersion -ne $version) { throw "EXE version $binaryVersion does not match source $version; rebuild before packaging" }
 Copy-Item -LiteralPath "$root/LICENSE","$root/THIRD_PARTY_NOTICES_RUST.md" -Destination $runtime
 $instructions = @"
-# AirBridge $version — Windows x64 preview
+# AirBridge $version — Windows x64
 
 Keep AirBridge.exe and all five DLLs in this folder. Run AirBridge.exe,
 connect the PC and iPhone/iPad to the same LAN, then choose
 Control Center → Screen Mirroring → AirBridge on the phone.
-F11: fullscreen. Esc: leave fullscreen. R: rotate.
+Press P for Picture in Picture, F11 for fullscreen and R to rotate.
+Drag the floating window to move it, scroll to resize and press Esc to return.
 If discovery is blocked, check guest Wi-Fi, VPN and firewall settings.
 The in-app local-network action requests administrator approval.
 
-## Русский
-
-Запустите AirBridge.exe; пять DLL должны лежать рядом. Подключите ПК
-и iPhone/iPad к одной сети. На телефоне: Пункт управления → Повтор экрана
-→ AirBridge. F11 — полный экран, Esc — выход, R — поворот.
-При проблемах проверьте VPN, гостевой Wi-Fi и брандмауэр.
-
-This is a preview. DRM and direct HLS playback are unsupported.
+DRM and direct HLS playback are unsupported.
 Source: AirBridge-$version-source.zip. See LICENSE, licenses/ and
 THIRD_PARTY_NOTICES_RUST.md for licensing and dependency source information.
 The matching FFmpeg/x264/zlib source and recipes are supplied separately as
@@ -154,8 +147,10 @@ AirBridge-$version-codec-sources.zip alongside the application release.
 "@
 [IO.File]::WriteAllText("$runtime/README.md",$instructions)
 New-Item -ItemType Directory -Force "$runtime/licenses" | Out-Null
-Copy-Item -LiteralPath "$root/assets/fonts/LICENSE-Inter.txt","$root/source/rust/FFMPEG-LICENSE.txt","$root/source/rust/FFMPEG-BUILD.txt","$root/source/rust/crates/rust-airplay/THIRD_PARTY_NOTICES.md" -Destination "$runtime/licenses"
+Copy-Item -LiteralPath "$root/assets/fonts/LICENSE-Geist.txt","$root/assets/fonts/LICENSE-SourceHanSans.txt","$root/source/rust/FFMPEG-LICENSE.txt","$root/source/rust/FFMPEG-BUILD.txt","$root/source/rust/crates/rust-airplay/THIRD_PARTY_NOTICES.md" -Destination "$runtime/licenses"
 Copy-Item -LiteralPath "$root/source/rust/licenses/X264-COPYING.txt","$root/source/rust/licenses/ZLIB-README.txt" -Destination "$runtime/licenses"
+Copy-Item -LiteralPath "$root/source/rust/crates/rust-glass/LICENSE-MIT" -Destination "$runtime/licenses/RUST-GLASS-LICENSE-MIT.txt"
+Copy-Item -LiteralPath "$root/source/rust/crates/rust-glass/LICENSE-APACHE" -Destination "$runtime/licenses/RUST-GLASS-LICENSE-APACHE.txt"
 Copy-Item -LiteralPath $codecStamp -Destination "$runtime/licenses"
 $runtimeHashes = Get-ChildItem -LiteralPath $runtime -File -Recurse | Sort-Object FullName | ForEach-Object {
     $relative = [IO.Path]::GetRelativePath($runtime,$_.FullName).Replace('\','/')

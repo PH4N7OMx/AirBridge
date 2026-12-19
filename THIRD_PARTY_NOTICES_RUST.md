@@ -42,13 +42,25 @@ The retained handshake test derives from AirPlay-Windows checkout `70203fd`, GPL
 Its provenance and upstream notices are in `source/rust/tests/support/`. The old C++
 engine and C# launcher are no longer distributed.
 
-The interface embeds unmodified **Inter 4.1 Regular and SemiBold** by Rasmus Andersson,
-under the SIL Open Font License 1.1. Font files and the required copyright/license
-notice are in `assets/fonts/`. Source: https://github.com/rsms/inter/releases/tag/v4.1
-The font is registered privately in the receiver process; no system installation is made.
-Interface symbols are original line geometry drawn in `src/ui_style.rs`; no SF Pro,
-SF Symbols, Apple logos or other Apple design resources are bundled.
+The interface embeds unmodified **Geist 1.9.2 Regular, Medium, SemiBold and Bold** by
+Vercel and Basement Studio, under the SIL Open Font License 1.1. Font files and the
+required copyright/license notice are in `assets/fonts/`.
+Source: https://github.com/vercel/geist-font/releases/tag/v1.9.2
+The font is loaded privately by the receiver process; no system installation is made.
 
-The AirBridge application icon in `assets/icons/` was created for this project with
-the built-in imagegen tool. The project license applies to that artwork; it is not
-Apple artwork. Its master PNG and Windows ICO are included with the source assets.
+Simplified Chinese uses **AirBridge Han Sans Regular**, a Source Han Sans SC
+subset from [kalibing/AirBridge](https://github.com/kalibing/AirBridge/blob/56f1d0f6a9b9ab81a7b8ecf902e23efb251d11c6/assets/fonts/AirBridgeHanSans-Regular.ttf).
+Copyright 2014-2025 Adobe. SIL Open Font License 1.1.
+See `assets/fonts/LICENSE-SourceHanSans.txt`.
+
+The receiver window uses a vendored, locally modified copy of **rust-glass 0.4.0**
+(https://github.com/MasterKPG/rust-glass), MIT OR Apache-2.0, in
+`source/rust/crates/rust-glass` with both license texts. Through it the application
+uses wgpu, winit, cosmic-text, zeno, AccessKit and arboard (MIT OR Apache-2.0 and
+compatible permissive licenses; exact versions are in `source/rust/Cargo.lock`).
+rust-glass is an independent project, not affiliated with Apple. Interface icons are
+its original vector paths; no SF Pro, SF Symbols, Apple logos or other Apple design
+resources are bundled.
+
+The original AirBridge icon was designed in FigCraft. The editable Tide Opal
+frame, PNG exports and Windows ICO are in `assets/icons/` under the project license.

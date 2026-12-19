@@ -259,6 +259,13 @@ impl RouteHandlers {
                 .collect();
             dictionary.insert("streams".to_owned(), plist::Value::Array(answer));
         }
+        // The sender asks /info again after identifying itself on this connection.
+        if let Some(resolve) = self.native_side && !client.model.is_empty() {
+            let side = resolve(&client.model).unwrap_or(4096);
+            self.identity.width = side;
+            self.identity.height = side;
+            log::info!("Auto display bound {side}x{side}");
+        }
         let authentication = self
             .pairing
             .as_ref()

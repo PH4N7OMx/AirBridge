@@ -22,44 +22,51 @@ another available port if another app owns it, and advertises
 The same discovery records are refreshed every 30 seconds without interrupting playback.
 Logs include actual mDNS announcements, interface changes, errors and name conflicts.
 
-Use **Настройки** in the toolbar for name, resolution, FPS, GPU decoding and HEVC. Changes save
-atomically and restart the receiver. **Auto resolution is on by default**: it advertises
-a 4096 × 4096 maximum for either orientation, and the phone chooses its actual stream.
-This does not force the phone's full native resolution. Disable Auto to use the manual
+Use the gear in the toolbar for name, resolution, FPS, video processing and HEVC. Changes save
+atomically and restart the receiver. **Auto resolution is on by default**: it initially advertises
+4096 × 4096. When SETUP identifies a known iPhone or iPad, the next /info
+on that connection uses the panel's long side for both limits, so the sender
+can rotate. Unknown models keep the initial bound. The sender chooses the actual stream. Disable Auto to use the manual
 width/height limits; new manual defaults are 1920 × 1080. Explicit manual limits are
 preserved; the legacy automatic 2622 × 2622 default is replaced in the form.
-The frame cap is 60 FPS, including older settings files containing max_fps=120.
+The advertised maximum is capped at 60 FPS, including older profiles.
+Auto prefers D3D11VA on the rendering adapter when texture sharing is available
+and the current scaling and rotation allow it. GPU requests D3D11VA even when
+conversion requires a download. CPU uses software decoding and scaling.
+The window itself always uses wgpu.
+The sender chooses the actual cadence and may stay at 30 or 60 FPS.
 Numeric fields accept digits only, with 1–60 FPS and 320–8192 pixels per dimension.
-**F11** toggles fullscreen, **Esc** exits
-fullscreen, and **R** rotates the displayed image. Recording and its Ctrl+R shortcut
-have been removed from the app; no recorder is created during normal operation.
+**F11** toggles fullscreen and **R** rotates the picture. During mirroring,
+**P** switches to a borderless, always-on-top Picture in Picture window.
+Drag to move, scroll to resize and press **Esc** to restore the previous window.
+The receiver also restores the window when the stream ends.
 
-The interface uses iOS-inspired light/dark palettes, grouped settings, keyboard-focusable
-switches and privately embedded Inter 4.1 fonts (SIL OFL 1.1). No font installation is
-required. Symbols are original vector geometry; no Apple fonts or SF Symbols are bundled.
-The **Вид** toolbar menu contains rotation, fullscreen and the three scaling modes.
-Fullscreen hides the toolbar, leaving the full client area for video. Status is in the
-header. Settings use a draggable custom header with a close button; Escape also closes.
-Switch thumbs animate for 180 ms; their track color changes immediately.
-Theme defaults to Windows app personalization and follows WM_SETTINGCHANGE updates.
-The System / Light / Dark choice is saved immediately without restarting the receiver.
-Theme changes use a 180 ms composited crossfade over the complete application windows,
-covering the synchronous repaint of native child controls. No per-control recoloring
-is exposed during the transition; the temporary overlay is mouse-transparent.
+The receiver window is drawn on the GPU (wgpu: DirectX 12 or Vulkan, with the WARP
+software adapter as a fallback) by a locally patched copy of rust-glass 0.4.0 in
+`crates/rust-glass`, a Liquid Glass style UI framework. The page background is the plain
+macOS window color; glass is kept on the controls that float over content: one toolbar
+group (View, Settings, More), its menus and the settings sheet. Over video the controls
+use clear glass and fade, together with the cursor, after 2.6 s without pointer movement;
+moving the pointer or hovering the top edge brings them back. Double-clicking the video
+toggles fullscreen. While audio plays, the blurred cover art is the page background.
+Text uses privately embedded Geist 1.9 (SIL OFL 1.1, Latin and Cyrillic); no font installation is required. Icons are rust-glass's original vectors;
+no Apple fonts or SF Symbols are bundled.
+The presentation worker supplies shared GPU surfaces or uploads RGBA pixels on the CPU path.
+Theme defaults to Windows app personalization and is polled twice a second. The
+System / Light / Dark choice is saved immediately without restarting the receiver.
 
 **Language** is chosen from the Windows display language on first launch; an unsupported
 language falls back to English. The saved language overrides subsequent Windows changes.
 Settings offer English, Russian, German, French, Spanish, Portuguese, Italian, Polish,
-Ukrainian and Turkish; changes apply immediately to the receiver, menus and tray.
+Ukrainian, Turkish and Simplified Chinese (embedded AirBridge Han Sans); changes apply immediately to the receiver, menus and tray.
 The UTF-8 catalog is embedded from `locales/ui.tsv`, with complete-catalog tests.
-The More menu contains reconnect/network/log/quit actions; Settings has its own button.
+The More menu contains reconnect/network/log/quit actions.
 
 The application icon and version metadata are compiled by `build.rs` using Windows SDK
 `rc.exe` (or `RC` override). The ICO is embedded; external image files are not needed
 for the portable runtime. Source artwork and license notes are in `../../assets/icons`.
-Settings remember their screen position; the receiver remembers position, normal size
-and maximized state. Placement is restored within an available monitor's work area.
-Fullscreen does not overwrite the saved normal placement. Layout state is separate
+The receiver remembers position, normal size and maximized state. Placement is restored within an available monitor's work area.
+Neither fullscreen nor Picture in Picture overwrites the saved normal placement. Layout state is separate
 from receiver preferences in `%LOCALAPPDATA%/AirBridge/window-state.ini`.
 
 The tray menu provides focus, reconnect, logs and exit. Closing the receiver normally
@@ -68,10 +75,10 @@ after two automatic recoveries per minute, use the tray's manual reconnect actio
 The UI remains responsive while the worker checks or stops the receiver. The child is
 assigned to a kill-on-close Windows job atomically during creation, preventing orphans.
 
-**••• → Доступ в локальной сети…** requests Windows administrator approval to add an
+**••• → Allow on local network…** requests Windows administrator approval to add an
 application firewall rule for **local-subnet traffic on Private/Domain profiles**. No
 firewall changes are made merely by starting or testing the app. Existing block rules or
-administrator policies may still prevent access. This action was not executed in QA.
+administrator policies may still prevent access.
 
 ## Local data
 
@@ -88,20 +95,26 @@ This is a new Rust implementation with the core receiver functionality; it does 
 duplicate every advanced option of the previous C++ UI.
 
 - H.264 and HEVC use D3D11VA when available, with software decoding when device creation
-  fails. GPU frames are transferred for double-buffered GDI display. The previous
-  zero-copy D3D11 presentation path and its VSync/latency controls are not ported.
+  fails. On Windows the window prefers a high-performance DX12 adapter. With
+  compatible D3D11VA surfaces the video processor writes to a shared texture on
+  that adapter. A shared fence orders writes and sampling without a CPU readback.
+  Manual rotation, nearest scaling and unsupported surfaces use CPU conversion.
+  The conversion honors the YUV matrix and full/limited range declared by the decoder.
   Compressed frames now use a bounded, ordered queue with asynchronous TCP backpressure.
   A separate presentation worker keeps just the latest decoded image, so slow GPU
   readback/color conversion cannot discard HEVC reference pictures and freeze the stream.
-  BGRA conversion follows the window size, reducing display work for high-resolution
-  streams while keeping source resolution for recording. Filtered reduction suppresses
-  aliasing in fine detail; final GDI stretching uses halftone filtering.
-  **Display → Sharp scaling (text)** is now the default Lanczos filter, retaining
-  more edge contrast than area averaging. **Smooth scaling** restores the softer
-  area filter. Selection applies to the next picture without reconnecting and is saved.
+  **View → Standard scaling** uses hardware video scaling on the shared GPU path
+  and Lanczos reduction with filtered GPU enlargement on the CPU path. **Unfiltered pixels** uses nearest-neighbor sampling in both
+  paths. The old Smooth setting maps to Standard. The worker keeps one source frame
+  for resizing and switching filters while the sender is idle.
+  **Show statistics** displays the source dimensions, decoded FPS → distinct frames submitted to the UI per second
+  and compressed video bitrate. These are receiver counters, not monitor refresh
+  rate. PC time is the median interval from local video queue entry to the
+  presentation call, excluding capture, network transmission and scanout.
 - Audio supports the FairPlay/AES stream path with AAC-ELD and ALAC through FFmpeg and
-  Windows output. Resampling allocates for the output rate and internal delay. A 40 ms
-  jitter buffer smooths scheduling, with a 120 ms cap before returning to 40 ms.
+  Windows output. Resampling allocates for the output rate and internal delay. A 25 ms
+  preroll absorbs jitter. Sustained backlog triggers up to 0.5% resampling
+  correction, with a 90 ms emergency cap before returning to 25 ms.
   Device hot-unplug may require reconnecting the receiver.
 - Legacy ANNOUNCE/UDP control framing is implemented. RSA-wrapped AirPlay 1 audio-key
   decryption is not implemented; a successful legacy setup test is not an audio proof.
@@ -110,8 +123,8 @@ duplicate every advanced option of the previous C++ UI.
   display, not recorded video. Rotation/display scaling are not a device-orientation sensor.
 - Direct HLS/video playback and DRM are not advertised or implemented. The app cannot
   display video that the sender does not transmit.
-- Real iPhone/iPad/Mac playback, live A/V synchronization, sustained high-resolution
-  performance and TikTok route switching still require testing with those devices.
+- Test each release on physical devices. Automated fixtures cannot verify live A/V sync,
+  Wi-Fi performance or app-specific playback restrictions.
 
 ## Build
 
@@ -132,22 +145,21 @@ and pkgconf build tools into the ignored `tools` directory. Subsequent setup run
 verify the cached SDK against its recipe fingerprint and DLL checksums.
 
 libclang 18.1.1 is a build tool installed locally under `tools`; it is not shipped.
-`build.ps1 -Deploy` copies the Rust executable and five codec DLLs to the package root.
+`source/build.ps1` runs Cargo with path remapping and copies the Rust executable and five codec DLLs to the package root.
 Version tags trigger `../../.github/workflows/release.yml`, which builds packages
-and creates an unpublished release draft. Local packaging uses
+and creates a regular, unpublished release draft using `docs/releases/vX.Y.Z.md`. Add the matching notes before tagging. Local packaging uses
 `../../scripts/Prepare-Release.ps1` (PowerShell 7; `-Installer` also needs Inno Setup).
 The build remaps profile/workspace paths to neutral locations. Packaging rejects
 files containing the current build machine's profile, workspace or hostname.
 
-For direct Cargo commands, from this directory:
+After setup, run `cargo build --release --locked` in `source/rust` to build
+`target/release/AirBridge.exe`. The workspace configuration in `.cargo/config.toml`
+provides the SDK and libclang paths. Running tests also needs the codec DLLs on PATH.
 
 ```powershell
-$env:FFMPEG_DIR = Join-Path $PWD 'vendor/ffmpeg-airbridge-9.0.2'
-$env:LIBCLANG_PATH = Join-Path $PWD 'tools/clang/clang/native'
-$env:PATH = "$env:FFMPEG_DIR/bin;$env:PATH"
+$env:PATH = "$PWD/vendor/ffmpeg-airbridge-9.0.2/bin;$env:PATH"
 cargo test --workspace --lib --bins --tests --locked
 cargo clippy --workspace --all-targets --locked -- -D warnings
-cargo build --release --locked
 ```
 
 ## Validation
@@ -156,15 +168,20 @@ Run the following automated checks from the package root:
 
 ```powershell
 py -3 source/rust/test_protocol.py AirBridge.exe
+py -3 source/rust/test_resolution.py
 py -3 source/rust/test_packaging.py
 py -3 source/rust/test_ui.py
 pwsh -ExecutionPolicy Bypass -File source/rust/Test-Stability.ps1
 ```
 
 `test_protocol.py` needs Python `cryptography`, and `test_ui.py` needs Pillow. The latter
-opens the receiver using a generated test fixture and captures only its windows with
-PrintWindow/BitBlt; QA images are saved only under the ignored `tools/ui-qa`.
-Its runtime logs and preferences are isolated in a temporary profile. The lifecycle script intentionally kills and suspends its own test receiver;
+opens the receiver on a generated test fixture, checks that the stream is on screen and
+that Picture in Picture and window restoration work, capturing only AirBridge's own window with
+PrintWindow; QA images are saved only under the ignored `tools/ui-qa`. Runtime logs and
+preferences are isolated in a temporary profile. The pages without a stream (landing,
+settings, menus, audio) are rendered offscreen for review with
+`AIRBRIDGE_QA_DIR=<folder> cargo test render_pages -- --ignored`, which writes raw RGBA
+images. The lifecycle script intentionally kills and suspends its own test receiver;
 close AirBridge and stop any phone stream before running it.
 
 ## Dependency provenance
@@ -177,7 +194,13 @@ close AirBridge and stop any phone stream before running it.
   recipes accompany release assets.
 - CPAL 0.17.3: https://github.com/RustAudio/cpal — Apache-2.0.
 - Tokio: https://github.com/tokio-rs/tokio — MIT.
-- windows-sys: https://github.com/microsoft/windows-rs — MIT OR Apache-2.0.
+- windows and windows-sys: https://github.com/microsoft/windows-rs — MIT OR Apache-2.0.
+- rust-glass 0.4.0: https://github.com/MasterKPG/rust-glass — MIT OR Apache-2.0;
+  source and licenses included in `crates/rust-glass`, with local fixes (function keys,
+  AltGr text input, image updates in place, window class name, task bar icon,
+  software adapter fallback, external GPU images and presentation timing).
+- wgpu, winit, cosmic-text, AccessKit (through rust-glass): MIT OR Apache-2.0.
+- Geist 1.9.2: https://github.com/vercel/geist-font — SIL OFL 1.1.
 
 Full resolved crate versions and registry checksums are in `Cargo.lock`.
 See `../../THIRD_PARTY_NOTICES_RUST.md` and the retained `tests/support/UPSTREAM_NOTICES.md`.

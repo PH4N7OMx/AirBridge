@@ -32,6 +32,7 @@ pub(crate) use helpers::stream_connection_id;
 pub struct RouteHandlers {
     legacy_announced: bool,
     identity: DeviceIdentity,
+    pub(crate) native_side: Option<fn(&str) -> Option<u64>>,
     fairplay: FairPlaySession,
     feedback: Option<Box<dyn FnMut() + Send>>,
     /// What a FLUSH does, if the caller wants to do anything.
@@ -89,6 +90,7 @@ impl RouteHandlers {
         let identity_volume = identity.initial_volume;
         Self {
             identity,
+            native_side: None,
             fairplay: FairPlaySession::new(),
             legacy_announced: false,
             feedback: None,

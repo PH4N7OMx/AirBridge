@@ -1,0 +1,3 @@
+[env]
+FFMPEG_DIR = { value = "vendor/ffmpeg-airbridge-9.0.2", relative = true }
+LIBCLANG_PATH = { value = "tools/clang/clang/native", relative = true }

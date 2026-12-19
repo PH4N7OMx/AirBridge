@@ -30,7 +30,7 @@ with tempfile.TemporaryDirectory(prefix='airbridge-portable-') as directory:
     kernel.LCIDToLocaleName.argtypes=[wintypes.DWORD,wintypes.LPWSTR,ctypes.c_int,wintypes.DWORD]
     locale=ctypes.create_unicode_buffer(85)
     kernel.LCIDToLocaleName(kernel.GetUserDefaultUILanguage(),locale,85,0)
-    supported=['en','ru','de','fr','es','pt','it','pl','uk','tr']
+    supported=['en','ru','de','fr','es','pt','it','pl','uk','tr','zh']
     expected=locale.value.split('-')[0].lower()
     if expected not in supported:expected='en'
     settings=folder/'settings/AirPlay-Windows/settings.ini'
@@ -38,8 +38,12 @@ with tempfile.TemporaryDirectory(prefix='airbridge-portable-') as directory:
     settings.write_text('language=zh-CN\n',encoding='utf-8')
     result=subprocess.run(command+['--port','0','--duration-seconds','1'],env=env,timeout=10)
     assert result.returncode==0
+    assert 'language=zh\n' in settings.read_text(), 'Simplified Chinese must persist'
+    settings.write_text('language=zz-ZZ\n',encoding='utf-8')
+    result=subprocess.run(command+['--port','0','--duration-seconds','1'],env=env,timeout=10)
+    assert result.returncode==0
     assert 'language=en\n' in settings.read_text(), 'Unsupported language must fall back to English'
-    print('PASS: first-launch Windows language selection and unsupported-language English fallback persisted')
+    print('PASS: Windows language, Simplified Chinese and unsupported-language English fallback persisted')
     with socket.socket() as occupied:
         occupied.bind(('127.0.0.1',0))
         occupied.listen()

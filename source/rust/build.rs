@@ -15,13 +15,15 @@ fn main() {
         .to_string_lossy()
         .trim_start_matches(r"\\?\")
         .replace('\\', "/");
+    let version = env!("CARGO_PKG_VERSION");
+    let numeric = version.replace('.', ",");
     fs::write(
         &rc,
         format!(
             r#"1 ICON "{path}"
 1 VERSIONINFO
-FILEVERSION 0,1,0,0
-PRODUCTVERSION 0,1,0,0
+FILEVERSION {numeric},0
+PRODUCTVERSION {numeric},0
 FILEOS 0x40004L
 FILETYPE 0x1L
 BEGIN
@@ -29,11 +31,11 @@ BEGIN
  BEGIN
   BLOCK "040904B0"
   BEGIN
-   VALUE "FileDescription", "AirBridge screen mirroring receiver\0"
+   VALUE "FileDescription", "AirBridge - AirPlay receiver for Windows\0"
    VALUE "ProductName", "AirBridge\0"
    VALUE "OriginalFilename", "AirBridge.exe\0"
-   VALUE "FileVersion", "0.1.0\0"
-   VALUE "ProductVersion", "0.1.0\0"
+   VALUE "FileVersion", "{version}\0"
+   VALUE "ProductVersion", "{version}\0"
   END
  END
  BLOCK "VarFileInfo"
