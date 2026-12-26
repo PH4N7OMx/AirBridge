@@ -28,8 +28,12 @@ impl Widget for Checkbox<'_> {
         let b = 22.0;
         let st = TextStyle::new(ui.ctx.theme.body_size);
         let l = ui.layout_text(self.label, &st);
-        let mut r = ui.allocate_response(vec2(b + 9.0 + l.size.x, 28.0), Sense::Click);
-        ui.ctx.focusable(r.id);
+        let mut r = ui.allocate_response_min(
+            vec2(b + 9.0 + l.size.x, 28.0),
+            vec2(b + 9.0 + l.size.x, 28.0),
+            Sense::Click,
+        );
+        ui.focusable(r.id);
         if r.clicked {
             *self.on = !*self.on;
             r.changed = true;
@@ -40,8 +44,9 @@ impl Widget for Checkbox<'_> {
         if r.hovered {
             ui.ctx.cursor = Cursor::Pointer;
         }
+        let l = ui.layout_text(self.label, &st.truncate(r.rect.width() - b - 9.0));
         let gel = PressEffect::update(ui.ctx, &r, 0.8);
-        let t = ui.ctx.animate_bool(r.id.with("on"), *self.on, Tuning::new(0.32, 0.62));
+        let t = ui.ctx.animate_bool(r.id.with("on"), *self.on, MARK);
         let c = Rect::from_center_size(
             vec2(r.rect.min.x + b * 0.5, r.rect.center().y),
             Vec2::splat(b * (1.0 + 0.12 * gel.amount)),
@@ -68,6 +73,9 @@ impl Widget for Checkbox<'_> {
     }
 }
 
+/// The mark of a checkbox and of a radio button, as it comes and goes.
+const MARK: Tuning = Tuning::new(0.32, 0.62);
+
 /// Glass well that fills with the accent color.
 fn check_face(ui: &mut Ui, r: &Response, gel: &PressEffect, c: Rect, corner: Corner, t: f32) {
     let accent = ui.ctx.theme.accent;
@@ -88,8 +96,7 @@ fn check_face(ui: &mut Ui, r: &Response, gel: &PressEffect, c: Rect, corner: Cor
     m.tint = Some(accent.alpha(0.92 * t));
     let mut g = Glass::new(c, corner, m);
     ui.ctx.prepare_glass(r.id, &mut g, true);
-    g.brightness = 0.02 * gel.amount.max(0.0);
-    g.glow = gel.glow;
+    gel.apply(&mut g);
     ui.painter().glass(&g);
 }
 
@@ -112,16 +119,21 @@ impl Widget for Radio<'_> {
         let b = 22.0;
         let st = TextStyle::new(ui.ctx.theme.body_size);
         let l = ui.layout_text(self.label, &st);
-        let r = ui.allocate_response(vec2(b + 9.0 + l.size.x, 28.0), Sense::Click);
-        ui.ctx.focusable(r.id);
+        let r = ui.allocate_response_min(
+            vec2(b + 9.0 + l.size.x, 28.0),
+            vec2(b + 9.0 + l.size.x, 28.0),
+            Sense::Click,
+        );
+        ui.focusable(r.id);
         if let Some(n) = ui.access(r.id, Role::RadioButton, r.rect) {
             n.label(self.label).toggled(self.selected);
         }
         if r.hovered {
             ui.ctx.cursor = Cursor::Pointer;
         }
+        let l = ui.layout_text(self.label, &st.truncate(r.rect.width() - b - 9.0));
         let gel = PressEffect::update(ui.ctx, &r, 0.8);
-        let t = ui.ctx.animate_bool(r.id.with("on"), self.selected, Tuning::new(0.34, 0.55));
+        let t = ui.ctx.animate_bool(r.id.with("on"), self.selected, MARK);
         let c = Rect::from_center_size(
             vec2(r.rect.min.x + b * 0.5, r.rect.center().y),
             Vec2::splat(b * (1.0 + 0.12 * gel.amount)),

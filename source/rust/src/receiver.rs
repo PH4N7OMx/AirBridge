@@ -69,7 +69,7 @@ pub fn run(model: Arc<Mutex<Model>>, settings: Settings) -> io::Result<i32> {
     let options = Options {
         title: "AirBridge".into(),
         size: (1000.0, 720.0),
-        min_size: (640.0, 560.0),
+        min_size: Some((640.0, 560.0)),
         vsync: true,
         low_power: false,
         visible: true,
@@ -369,6 +369,13 @@ impl App for Receiver {
         if let Some(waker) = ctx.waker() {
             WAKER.set(waker).ok();
         }
+        self.images_lost(ctx);
+    }
+
+    fn images_lost(&mut self, ctx: &mut Context) {
+        self.imported = None;
+        self.video_shown = None;
+        self.artwork_shown = None;
         if let Some(icon) = &self.icon {
             self.icon_image = ctx.add_image(icon.width, icon.height, icon.pixels.clone());
         }
@@ -818,7 +825,7 @@ impl Receiver {
         let mut used = 0.0;
         sheet(ctx, Id::new("settings"), &mut open, width, height, |ui| {
             ui.horizontal(|ui| {
-                let w = ui.available_width() - ui.ctx.theme.control_height;
+                let w = ui.available_width() - ui.spacing - ui.ctx.theme.control_height;
                 ui.vertical(w, |ui| {
                     ui.heading(tr("settings"));
                 });

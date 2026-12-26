@@ -2,6 +2,8 @@
 
 How to build an app with rust-glass. Every Rust block on this page is compiled by `cargo test`.
 
+To see each component live next to its code and its options, run Glass Studio from a clone of the [repository](https://github.com/MasterKPG/rust-glass): `cargo run --release -p glass-studio`.
+
 - [Set up a project](#set-up-a-project)
 - [The app loop](#the-app-loop)
 - [Put things on screen](#put-things-on-screen)
@@ -13,6 +15,7 @@ How to build an app with rust-glass. Every Rust block on this page is compiled b
 - [Images and wallpaper](#images-and-wallpaper)
 - [Theme](#theme)
 - [Materials](#materials)
+- [How the glass is drawn](#how-the-glass-is-drawn)
 - [Custom painting and your own widgets](#custom-painting-and-your-own-widgets)
 - [Animation and repainting](#animation-and-repainting)
 - [Keyboard, clipboard and links](#keyboard-clipboard-and-links)
@@ -76,6 +79,7 @@ opt-level = 3
 Implement `App` for your state and pass it to `run`.
 
 - `setup(&mut self, ctx)` runs once before the first frame. Upload images and change the theme here.
+- `images_lost(&mut self, ctx)` runs after the graphics device was reset, for example by a driver update. The window recovers by itself; add your images again here and keep their new ids.
 - `update(&mut self, ctx, info)` runs for every frame. It reads input, changes your state and describes the whole screen. When the size of something had to be guessed, it runs again for the same frame without input.
 - `file_dropped(&mut self, ctx, path)` runs when a file is dropped on the window.
 - `close_requested(&mut self, ctx)` runs when the user closes the window. Return `false` to keep running, for example after `ctx.hide_window()` for an app that lives in the tray. `ctx.show_window()` brings it back.
@@ -94,7 +98,7 @@ fn counter(ui: &mut Ui, n: &mut i32) {
 }
 ```
 
-The fields of `Options` are `title`, `size` and `min_size` in points, `vsync`, `low_power`, which prefers the integrated GPU on machines with two, `visible` (false starts the app hidden), `icon` for the window and task bar, and `title_bar_follows_theme` and `title_bar_colors` for the title bar on Windows.
+The fields of `Options` are `title` and `size` in points, `min_size`, which is `None` to take the minimum size from the content, `vsync`, `low_power`, which prefers the integrated GPU on machines with two, `visible` (false starts the app hidden), `icon` for the window and task bar, and `title_bar_follows_theme` and `title_bar_colors` for the title bar on Windows.
 
 `FrameInfo` holds timings of recent frames (`ui_ms`, `encode_ms`, `gpu`, `interval_ms`) in case you want to show them. These are smoothed, so one slow frame barely moves them. `info.last` has the last frame as measured and `info.peak` the slowest values of the last two seconds, which is what to look at for a hitch. `gpu.gpu_ms` is `None` where the GPU cannot measure time. `gpu.redrawn_px` tells how much of the window the last frame drew again.
 
@@ -204,6 +208,59 @@ fn layout(ui: &mut Ui) {
 }
 ```
 
+Flexible items share what is left of a row, or of a column with a fixed height:
+
+```rust
+use rust_glass::prelude::*;
+
+fn bar(ui: &mut Ui, query: &mut String) {
+    ui.horizontal(|ui| {
+        ui.add(Button::icon_only(Icon::ChevronLeft));
+        // Takes the room the buttons leave, between 120 and 400 points.
+        Fill::new().min(120.0).max(400.0).show(ui, |ui| {
+            ui.add(TextEdit::new(query));
+        });
+        // Pushes the last button to the end of the row.
+        ui.spacer();
+        ui.add(Button::icon_only(Icon::Share));
+    });
+}
+```
+
+Each flexible item gets an equal share within its own limits. The share is measured in the frame before, and the frame is laid out again before it is shown whenever that measure changes.
+
+### When the window gets smaller
+
+Layout works the way Apple's does: a layout offers each widget the width it has, and the widget takes what it needs within it. Nothing has to be done per widget:
+
+- A widget gets at most the width of its row or column. A button whose label does not fit ends it in an ellipsis, and a segmented control shares what it gets among its segments.
+- A row made with `ui.horizontal` goes on in a new line when the next widget does not fit, like SwiftUI's `ViewThatFits` falling back to a layout that fits. Rows in a fixed rectangle, such as `ui.row_in_rect`, stay on one line.
+- Text wraps in a column and in a row that goes on in new lines, and ends in an ellipsis in a row of a fixed height. `TextStyle::truncate(width)` keeps any text to one line of that width.
+- A `SettingsRow` puts its controls under the title when they do not fit beside it, as iOS does at large text sizes.
+- `NavigationBar` and `Toolbar` put the items that do not fit into an overflow menu, and a toolbar search field without room for its hint becomes a round search button.
+- Cards, glass panels and `Panel` clip what still does not fit, so nothing reaches past their edges.
+
+`ui.bottom(|ui| ...)` pins content to the bottom of a layout and leaves the space above it to what comes next, so a footer and a list above it never cover each other. Put the list in a `ScrollArea` for windows that are too short for it.
+
+The window takes its minimum size from its content, as macOS does. Every layout adds up the smallest size its widgets take with nothing going out of it, `ui.minimum()`: a button down to its first letter and an ellipsis, wrapping text down to its longest word, a slider down to 80 points, a scroll area down to one row along the way it scrolls. `Panel` and `region` report theirs, and the window works out the smallest size that keeps every one of them at its minimum. It learns from each resize how a panel follows the window, so a sidebar of a fixed width, a page that grows beside it and a bar pinned to the bottom each count as they are.
+
+Set the minimum of a container yourself with `Panel::min_size(size)` or `ui.min_size(size)` inside it. A widget of your own that still works when it gets narrower takes its space with `ui.allocate_min(size, min)`, and one that cannot get narrower with `ui.allocate_fixed(size)`; `ui.allocate(size)` counts only its height. `Options::min_size` replaces all of this with a fixed minimum, and `ctx.report_container(id, rect, min)` adds a container of your own that follows the window.
+
+```rust
+use rust_glass::prelude::*;
+
+fn sidebar(ui: &mut Ui, page: &mut usize) {
+    ui.bottom(|ui| {
+        ui.caption("Footer");
+    });
+    ScrollArea::new().show(ui, |ui| {
+        nav_list(ui, page, &[(Icon::Music, "Player"), (Icon::Mail, "Inbox")]);
+    });
+}
+```
+
+`ui.concentric(rect, minimum)` returns corners for a shape inside a card, a glass panel or a `Panel` that share their center with the corners around it, so nested rounded shapes run parallel. Each corner is worked out on its own: a row across the top of a panel is round where it meets the panel's corners and takes `minimum` at the bottom, as `Corner::Each`. `ui.container_shape(rect, corner)` sets that shape for your own containers.
+
 `ui.available_width()` and `ui.available_height()` tell how much room is left. `ui.in_rect(id, rect, |ui| ...)` ignores the flow and lays out in a rectangle you choose. `ui.align = Align::Center` centers the widgets of a vertical layout.
 
 `ui.add_enabled(condition, |ui| ...)` dims everything inside and blocks input while the condition is false.
@@ -213,6 +270,8 @@ Most widgets get their identity from their position in the layout. If widgets co
 ## Scrolling and long lists
 
 `ScrollArea::new()` scrolls vertically, `ScrollArea::horizontal()` sideways and `ScrollArea::both()` on two axes. An area fills the remaining height unless you call `.height(h)`. Two scroll areas in one `Ui` need different ids.
+
+The wheel, a touchpad and a finger on a touch screen all scroll. With `.refresh(&mut refreshing)` a finger can pull the content down to check for something new: `refreshing` turns `true`, a spinner shows, and the content goes back up when you set it to `false`. Offer a key or a button as well, since a mouse cannot pull.
 
 ```rust
 use rust_glass::prelude::*;
@@ -309,6 +368,7 @@ struct Form {
     query: String,
     volume: f32,
     steps: f32,
+    balance: f32,
     size: f32,
     count: i32,
     wifi: bool,
@@ -316,10 +376,12 @@ struct Form {
     choice: usize,
     range: usize,
     quality: usize,
+    page: usize,
+    row: usize,
     tags: usize,
 }
 
-fn form(ui: &mut Ui, f: &mut Form, color: &mut Color) {
+fn form(ui: &mut Ui, f: &mut Form, color: &mut Color, date: &mut Date, time: &mut Time) {
     // Text
     ui.heading("Heading");
     ui.subheading("Subheading");
@@ -348,6 +410,7 @@ fn form(ui: &mut Ui, f: &mut Form, color: &mut Color) {
     // Values
     ui.slider(&mut f.volume, 0.0..=1.0);
     ui.add(Slider::new(&mut f.steps, 0.0..=8.0).step(1.0).width(300.0).tint(Color::PURPLE));
+    ui.add(Slider::new(&mut f.balance, -1.0..=1.0).ticks(3));
     ui.add(Stepper::new(&mut f.count, 0..=10));
     ui.add(DragValue::new(&mut f.size).range(0.0..=100.0).speed(0.5).suffix(" pt"));
     ui.color_picker(color);
@@ -360,6 +423,13 @@ fn form(ui: &mut Ui, f: &mut Form, color: &mut Color) {
     ui.segmented(&mut f.range, &["Day", "Week", "Month"]);
     ui.add(Segmented::new(&mut f.tags, &["All", "Photos", "Links"]).fit());
     ComboBox::new(&mut f.quality, &["Low", "High"]).width(160.0).show(ui);
+    ui.add(PageDots::new(&mut f.page, 4));
+    ui.add(WheelPicker::new().column(WheelColumn::new(&mut f.row, 24, |i| format!("{i:02}")).wraps()));
+
+    // Dates and times
+    DateTimeRow::new("Starts").date(date).time(time).minute_step(5).show(ui);
+    ui.add(DatePicker::new(date));
+    ui.add(TimePicker::new(time));
 
     // Text input
     ui.text_edit(&mut f.name, "Name");
@@ -390,6 +460,81 @@ fn form(ui: &mut Ui, f: &mut Form, color: &mut Color) {
 A `Response` tells what happened: `clicked()`, `changed()`, `hovered()`, and fields such as `held`, `double_clicked`, `secondary_clicked`, `delta` and `rect`.
 
 `Icon::ALL` lists the built in icons. They are vectors and stay sharp at any size.
+
+## Bars
+
+`TabBar` can keep an accessory, such as a mini player, and minimize while content scrolls down, as tab bars do on iOS 27. `accessory(height)` keeps room above the bar, and `TabBarResponse::accessory` says where to draw it this frame. `minimize_on_scroll(offset)` shrinks the bar into a round button with the icon of the current tab once the content has scrolled down a little over 70 points, drops the accessory into the row beside it, and expands it again when the content scrolls back up or reaches the top. `search_tab()` makes the last tab a search tab that splits off into a round button at the other end. `search(&mut query, hint)` keeps the search out of the tabs: a round button beside the bar turns into a field over it, and while `TabBarResponse::searching` is `true` you show results in place of the content. Draw a compact form of the accessory once `TabBarResponse::minimized` is past one half.
+
+```rust
+use rust_glass::prelude::*;
+use rust_glass::widgets::scroll::scroll_offset;
+
+const TABS: [(Icon, &str); 3] = [(Icon::Home, "Home"), (Icon::Music, "Library"), (Icon::Search, "Search")];
+
+fn music(ctx: &mut Context, screen: Rect, tab: &mut usize) {
+    let mut offset = 0.0;
+    region(ctx, "music", screen, |ui| {
+        offset = scroll_offset(ui, "songs").y;
+        ScrollArea::new().id("songs").show(ui, |ui| {
+            ui.label("Songs");
+        });
+    });
+    let bar = TabBar::new(tab, &TABS)
+        .search_tab()
+        .accessory(60.0)
+        .minimize_on_scroll(offset)
+        .show(ctx, Id::new("tabs"), vec2(screen.center().x, screen.max.y - 60.0));
+    if let Some(rect) = bar.accessory {
+        let compact = bar.minimized > 0.5;
+        // Draw the mini player in `rect`, without the skip buttons when compact.
+        let _ = (rect, compact);
+    }
+}
+```
+
+`NavigationBar` sits at the top of a screen with a round back button, buttons at the trailing edge and a title. Put a `LargeTitle` first in the scroll area below it and pass its rectangle on: the bar shows its own title once the large title has scrolled under the bar buttons, and a frosted scroll edge in the color of your content covers what scrolls beneath it. `Toolbar` puts round buttons, capsules and a search field along the bottom, each its own piece of glass. Both are measured on iOS 27 Mail. Draw them after the content. In a wide window, `Toolbar::max_width` keeps the row centered at the width you give. `Toolbar::search(&mut query)` turns the search item into a field that opens across the bar with a close button, as in iOS 27 Mail; while `BarResponse::searching` is true, show results instead of your content.
+
+The fonts of large titles and bars come from `ctx.theme.typography`. Sizes follow iOS; choose the weights for your app, for example `ctx.theme.typography.large_title = TextStyle::new(34.0).weight(Weight::Bold)`. The defaults are a step heavier, as measured on a phone with Bold Text on.
+
+```rust
+use rust_glass::prelude::*;
+
+const TRAILING: [BarItem<'static>; 2] = [BarItem::Text("Select"), BarItem::Icon(Icon::Ellipsis)];
+const TOOLS: [BarItem<'static>; 3] =
+    [BarItem::Icon(Icon::Filter), BarItem::Search("Search"), BarItem::Icon(Icon::Compose)];
+
+fn inbox(ctx: &mut Context, screen: Rect) {
+    let mut title = Rect::NOTHING;
+    region(ctx, "inbox", screen, |ui| {
+        // Content starts below the bar buttons and ends above the toolbar.
+        ScrollArea::new().insets(16.0 + 44.0, 28.0 + 48.0 + 16.0).show(ui, |ui| {
+            title = ui.add(LargeTitle::new("Inbox").subtitle("4 Unread")).rect;
+            ui.label("First message");
+        });
+    });
+    let bar = NavigationBar::new("inbox").back(true).title("Inbox").trailing(&TRAILING).large_title(title).show(ctx, screen);
+    if bar.clicked == Some(0) {
+        // Select was clicked.
+    }
+    let tools = Toolbar::new("inbox", &TOOLS).show(ctx, screen);
+    if tools.clicked == Some(0) {
+        // Filter.
+    }
+}
+```
+
+`group` puts several items on one piece of glass, on both bars. The index of each item stays the same:
+
+```rust
+use rust_glass::prelude::*;
+
+const VIEW: [BarItem<'static>; 3] =
+    [BarItem::Icon(Icon::Layers), BarItem::Icon(Icon::Search), BarItem::Icon(Icon::Plus)];
+
+fn calendar(ctx: &mut Context, screen: Rect) {
+    NavigationBar::new("calendar").title("November").trailing(&VIEW).group(0..3).show(ctx, screen);
+}
+```
 
 ## Menus, dialogs and windows
 
@@ -429,7 +574,8 @@ struct Overlays {
 }
 
 fn overlays(ctx: &mut Context, o: &mut Overlays) {
-    // The last button is the primary one.
+    // Listed from cancel to primary; the alert lays them out in the
+    // platform's order.
     let buttons = ["Cancel", "Delete"];
     let picked = alert(ctx, Id::new("confirm"), &mut o.confirm, "Delete file?", "It is gone for good.", &buttons);
     if picked == Some(1) {
@@ -449,11 +595,139 @@ fn overlays(ctx: &mut Context, o: &mut Overlays) {
 
 `modal` is an `alert` with your own content. Escape closes menus, alerts, modals and sheets.
 
-`context_menu(ui.ctx, &response, width, |ui| ...)` opens a menu on a right click on the widget that returned `response`. `response.on_hover_text(ui, "text")` shows a tooltip.
+A sheet follows a drag from its grip: a short flick down or a pull past a quarter of its height closes it, and a flick up keeps it open.
+
+`Sheet` is the builder behind `sheet`, with more options: `within(rect)` puts it at the bottom of an area such as a phone sized screen, `gap(0.0)` attaches it to the edge, `opaque()` fills it with a solid color as iOS does at full height, and `from(source)` grows it out of the button that opened it. A toolbar or navigation bar gives the glass of each button with `BarResponse::source`. The glass of the button swells into a card that shows the content of the sheet at a small scale, grows into the sheet, and flows back into the button when the sheet closes, as the New Message sheet does in iOS 27 Mail. The button leaves out its glass and icon while the sheet holds them, and the content takes input once the sheet is in place.
+
+```rust
+use rust_glass::prelude::*;
+
+const TOOLS: [BarItem<'static>; 2] = [BarItem::Search("Search"), BarItem::Icon(Icon::Compose)];
+
+fn compose(ctx: &mut Context, screen: Rect, open: &mut bool) {
+    let tools = Toolbar::new("inbox", &TOOLS).show(ctx, screen);
+    if tools.clicked == Some(1) {
+        *open = true;
+    }
+    let mut sheet = Sheet::new("compose").size(screen.width(), screen.height() - 60.0).within(screen).gap(0.0).opaque();
+    if let Some(source) = tools.source(1) {
+        sheet = sheet.from(source);
+    }
+    sheet.show(ctx, open, |ui| {
+        ui.heading("New Message");
+    });
+}
+```
+
+`detents` lets a sheet stop at several sizes, as the sheet of iOS 27 Maps does. Drag it from any free spot; a flick goes on to the next size. A small sheet floats over the content, which still takes input. At `Detent::Large` the sheet meets the edges, turns solid and dims what is behind it. The index of the current size is yours to read and set, and `persistent()` keeps the sheet from being dragged away:
+
+```rust
+use rust_glass::prelude::*;
+
+const STOPS: [Detent; 3] = [Detent::Height(62.0), Detent::Medium, Detent::Large];
+
+fn places(ctx: &mut Context, open: &mut bool, stop: &mut usize) {
+    let bar = *stop == 0;
+    Sheet::new("places").detents(&STOPS, stop).persistent().show(ctx, open, |ui| {
+        ui.heading("Places");
+        if !bar {
+            ui.label("Home");
+        }
+    });
+}
+```
+
+`confirmation` asks before an action, in a glass panel that grows out of the button that asked, as the delete button of iOS 27 Photos does: the glass of the button pinches into a drop that swells into the panel, with a message above a button for each action, and it flows back into the button when it closes. Open it with `ctx.set_popup(id, true)` and call it every frame. It returns the index of the chosen action; a press outside or Escape closes it without one. `Action::destructive` shows the label in red.
+
+```rust
+use rust_glass::prelude::*;
+
+const TOOLS: [BarItem<'static>; 3] = [BarItem::Icon(Icon::Share), BarItem::Spacer, BarItem::Icon(Icon::Trash)];
+
+fn photo_tools(ctx: &mut Context, screen: Rect) {
+    let bar = Toolbar::new("photo", &TOOLS).show(ctx, screen);
+    let id = Id::new("delete photo");
+    if bar.clicked == Some(2) {
+        ctx.set_popup(id, true);
+    }
+    if let Some(trash) = bar.source(2) {
+        let message = "This photo will be deleted from the library.";
+        if confirmation(ctx, id, trash, message, &[Action::destructive("Delete Photo")]) == Some(0) {
+            // Delete it.
+        }
+    }
+}
+```
+
+`BarItem::Spacer` pushes the items around it apart, so a toolbar can have a button at each end and one in the middle.
+
+A control of your own can lend its glass to such an overlay: describe it in a `GlassSource` and leave out its glass and content while `ctx.glass_taken(id)` is true. An overlay of your own takes the glass with `ctx.take_glass(id)` in every frame it draws it.
+
+`SwipeActions` puts actions behind a row. A sideways drag or a touchpad uncovers them, a long swipe picks the first one, and a click elsewhere closes the row. Give each row a key that stays with its item. An action marked `destructive` closes the gap once your list leaves the row out.
+
+```rust
+use rust_glass::prelude::*;
+
+fn tasks(ui: &mut Ui, tasks: &mut Vec<(String, bool)>) {
+    let done = [SwipeAction::new(Icon::Check, "Done").tint(Color::GREEN)];
+    let delete = [SwipeAction::new(Icon::Trash, "Delete").destructive()];
+    let mut deleted = None;
+    for (i, (name, is_done)) in tasks.iter_mut().enumerate() {
+        let row = SwipeActions::new(&*name).leading(&done).trailing(&delete);
+        let picked = row.show(ui, |ui, _| {
+            ui.label(name);
+        });
+        *is_done |= picked.leading == Some(0);
+        if picked.trailing == Some(0) {
+            deleted = Some(i);
+        }
+    }
+    if let Some(i) = deleted {
+        tasks.remove(i);
+    }
+}
+```
+
+`context_menu(ui.ctx, &response, width, |ui| ...)` opens a menu on a right click on the widget that returned `response`. It grows at the pointer out of a small drop and shrinks back into it. A right click elsewhere on the widget while it is open closes it where it is and opens a new one at the new place, so the content closure is an `FnMut` that may run twice in a frame while the old menu leaves. `response.on_hover_text(ui, "text")` shows a tooltip.
+
+`ContextMenu` is the builder behind `context_menu`. With `preview(size, draw)` a secondary click or a long press lifts the target into a larger preview, as iOS 27 Photos does for a long press on a photo: the window behind dims, the preview flies to a place where it and the menu fit, and the menu grows in below it from its corner. With `lift(draw)` the target itself rises out of the page a little larger, as the address bar of iOS 27 Safari does, with the menu centered below it, or above it near the bottom of the window. Leave the target out while `ContextMenu::shown(ctx, &response)` is true, since the menu draws it meanwhile, and call `ContextMenu::close` when an item was chosen. `MenuPalette` puts a row of icon buttons with captions at the top of a menu, `MenuItem::submenu` opens a menu inside the menu, `MenuItem::chevron` marks an item that opens a sheet or a page with more choices, and `ui.separator()` divides the menu into sections.
+
+```rust
+use rust_glass::prelude::*;
+
+fn photo(ui: &mut Ui, image: ImageId) {
+    let r = ui.allocate_response(vec2(120.0, 120.0), Sense::Click);
+    if !ContextMenu::shown(ui.ctx, &r) {
+        ui.painter().image(r.rect, 0.0, image, rect(0.0, 0.0, 1.0, 1.0), Color::WHITE);
+    }
+    let mut chosen = false;
+    ContextMenu::new(&r)
+        .preview(vec2(180.0, 390.0), |p, at| p.image(at, 23.0, image, rect(0.0, 0.0, 1.0, 1.0), Color::WHITE))
+        .show(ui.ctx, |ui| {
+            let actions = [(Icon::Copy, "Copy"), (Icon::Share, "Share"), (Icon::Eye, "Hide")];
+            chosen |= MenuPalette::new(&actions).show(ui).is_some();
+            ui.separator();
+            MenuItem::new("Add To").icon(Icon::Folder).submenu(ui, |ui| {
+                for album in ["Favorites", "Holidays"] {
+                    chosen |= ui.add(MenuItem::new(album)).clicked();
+                }
+            });
+            ui.separator();
+            chosen |= ui.add(MenuItem::new("Delete").icon(Icon::Trash).destructive()).clicked();
+        });
+    if chosen {
+        ContextMenu::close(ui.ctx, &r);
+    }
+}
+```
+
+A control of your own can open a menu that grows out of its glass with `popup_from`. Pass `PopupFrom::Glass` with the shape, corners, material, darkness and press glow of the control: the glass first pinches into a small round drop, the drop swells round and stretches into the menu, and the menu flows back into the control when it closes, and its content stays inside its rounded shape. Skip painting the control's glass while `popup_shown(ctx, id)` is true, so there is only ever one piece of glass. `PopupFrom::Fill` lifts a control drawn as a fill, such as a button on a glass card, into the glass of the menu: fade the fill by `1.0 - popup_cover(ctx, id)`. `PopupFrom::Point` grows from a point. `PopupFrom::Source` grows out of the glass of another control, such as a toolbar button from `BarResponse::source`, and takes the glass over through `ctx.take_glass`.
+
+Popups flow like a drop of liquid, fitted frame by frame to the menus of iOS 27. The press throws the glass out of the control, the volume pours in ahead of the outline so the drop first swells round, and it then stretches into the menu and pulls its short side back. On the way home the outline pulls in first, the side bulges, and the drop drains into the control and lands with a small give. The motion is `animation::Liquid`, with `Flow::GROW` and `Flow::SHRINK`; use it for glass of your own that changes shape. With `Theme::reduce_motion` it moves without bulges or overshoot.
 
 ## Images and wallpaper
 
-`ctx.add_image(width, height, rgba)` uploads 8 bit RGBA pixels and returns an `ImageId`. Upload each image once, for example in `setup`, and free it with `ctx.remove_image(id)` when it is no longer needed. rust-glass does not decode files. The `image` crate does.
+`ctx.add_image(width, height, rgba)` uploads 8 bit RGBA pixels and returns an `ImageId`. Upload each image once, for example in `setup`, add it again in `images_lost`, and free it with `ctx.remove_image(id)` when it is no longer needed. rust-glass does not decode files. The `image` crate does.
 
 ```rust
 use rust_glass::prelude::*;
@@ -482,6 +756,22 @@ impl App for Gallery {
 }
 ```
 
+`Thumbnail` draws a whole window in miniature, for an overview of pages or documents. Its content gets a `Context` with a window of its own, so bars, menus and sheets place themselves inside it, and it is laid out again only in the frames that show it. It takes no input. Sense clicks on the area around it.
+
+```rust
+use rust_glass::prelude::*;
+
+fn overview(ui: &mut Ui) {
+    let card = ui.allocate_response(vec2(240.0, 150.0), Sense::Click);
+    Thumbnail::new("notes", vec2(480.0, 300.0)).corner(16.0).show(ui, card.rect, |ctx| {
+        let screen = ctx.screen;
+        let page = ctx.theme.background_color();
+        ctx.background().fill(screen, 0.0, page);
+        region(ctx, "page", screen.shrink(24.0), |ui| ui.heading("Notes"));
+    });
+}
+```
+
 ## Theme
 
 `ctx.theme` is a plain struct. Change it in `setup` or at any time in `update`.
@@ -499,16 +789,43 @@ fn configure(ctx: &mut Context) {
 
 | Field | Default | Meaning |
 | --- | --- | --- |
-| `dark` | `false` | Dark content. Small glass elements decide for themselves from what is behind them. |
+| `dark` | `false` | Dark content and dark glass. |
 | `accent` | `Color::BLUE` | Prominent buttons, links, focus rings. |
 | `glass_tint` | `0.35` | 0 is the clearest glass, 1 is fully tinted. Also sets how clear the lifted lenses are. |
-| `adaptive` | `true` | Small glass switches between light and dark with its backdrop. |
+| `adaptive` | `false` | Small glass switches between light and dark with its backdrop, instead of following `dark`. |
 | `reduce_transparency` | `false` | Denser surfaces. |
 | `reduce_motion` | `false` | No overshoot. |
 | `increase_contrast` | `false` | Stronger edges. |
+| `platform` | `Platform::current()` | Windows, macOS or Linux conventions. `set_platform` also sets `button_order`. |
+| `idiom` | `Idiom::current()` | `Desktop` for a pointer, `Touch` for fingers: every control reacts within 44 points and any long press opens a context menu. |
+| `button_order` | from the platform | `PrimaryFirst` on Windows, `PrimaryLast` on macOS and Linux. |
+| `long_press` | `0.5` | Seconds a press is held before it opens a context menu. |
+| `dates` | `DateStyle::DEFAULT` | Names of the months and days, the first day of the week, and the 24 or 12 hour clock of the date and time pickers. |
 | `regular`, `clear`, `thick`, `lens`, `blob`, `blob_labels` | presets | Materials used by the widgets. |
 | `control_height`, `spacing` | `36`, `10` | Sizes in points. |
 | `body_size`, `caption_size`, `title_size` | `14`, `12`, `24` | Font sizes. |
+
+A long press of a touch screen opens context menus with either idiom, as on Windows. To preview another platform, switch it in `setup`:
+
+```rust
+use rust_glass::prelude::*;
+
+fn preview(ctx: &mut Context) {
+    ctx.theme.set_platform(Platform::Windows);
+    ctx.theme.idiom = Idiom::Touch;
+}
+```
+
+The date and time pickers write dates in English, with weeks from Monday and 24 hours. `theme.dates` changes that for all of them, and its `months`, `short_months` and `weekdays` take names in any language:
+
+```rust
+use rust_glass::prelude::*;
+
+fn american(ctx: &mut Context) {
+    ctx.theme.dates = DateStyle { first_weekday: 6, twelve_hour: true, ..DateStyle::DEFAULT };
+    assert_eq!(ctx.theme.dates.time(Time::new(17, 5)), "5:05 PM");
+}
+```
 
 Text uses the interface font of the platform. `ctx.text.add_font(bytes)` registers a font file, and `ctx.text.sans = "Family".into()` switches to it.
 
@@ -516,7 +833,7 @@ Text uses the interface font of the platform. `ctx.text.add_font(bytes)` registe
 
 A `Material` holds every parameter of the glass. Presets: `REGULAR` for controls and bars, `CLEAR` for controls over photos and video, `THICK` for menus and panels, `LENS` for lifted thumbs, `BLOB` for the tab bar selection.
 
-Start from a preset and change what you need. The Material Lab page of the showcase edits most of this live.
+Start from a preset and change what you need. The studio page of Glass Studio edits every number live and exports the result as Rust.
 
 ```rust
 use rust_glass::prelude::*;
@@ -545,15 +862,54 @@ Parameters that change the look the most:
 - `refraction` and `depth`: how far the edge bends light, and how wide the bent zone is.
 - `dispersion`: color fringes, as a fraction of the bend.
 - `blur`: blur radius of the backdrop.
-- `light_range` and `dark_range`: the brightness range the backdrop is squeezed into. A narrow range near white keeps dark text legible over anything.
+- `light_range` and `dark_range`: the brightness range the backdrop is mapped into. A narrow range near white keeps dark text legible over anything.
+- `range_slope`: how fast the brightness follows the backdrop within that range, for light and dark glass. A steep slope gives dark content the contrast, a gentle one bright content, and 0 fills the range evenly.
+- `saturation`: how much of the color behind the glass passes through. 1 is all of it.
 - `rim`, `dark_edge`, `inner_glow`: light on the edge.
 - `shadow`, `shadow_radius`, `shadow_tint`: the shadow, and how much color it carries.
+- `shadow_hollow`: how far the shadow is a ring cast by the edge alone, as under the clear thumb of a slider. The ring also shows inside the glass.
 - `glass_tint_response`: how much the `glass_tint` setting applies. Set it to 0 for a lens that sits above its own label, or the label turns milky.
 - `liquidity`: how liquid the glass feels in motion, from 0 (rigid) to 1. Thumbs read it from `theme.lens`, the tab bar from `theme.blob`. Liquid glass stretches more as it speeds up and slows down, and wobbles longer before it settles.
 
 A press lights the glass where it touches, the way iOS does. Buttons get it through `PressEffect::apply`; for your own glass, set `glass.glow = Some((position, strength))` or call `.glow(position, strength)`.
 
-`.adaptive()` lets a panel switch between light and dark with its backdrop. Keep that for small panels.
+Glass is light or dark with `theme.dark`, over any backdrop. `Glass::darkness` sets it for one piece. With `theme.adaptive`, buttons, bars and panels with `.adaptive()` switch with what is behind them instead. Keep that for small panels.
+
+### Glass containers
+
+Glass drawn inside a `GlassContainer` is drawn as one surface. Glass further apart than half its spacing keeps its own shape; closer than that, a liquid neck bridges the gap where the two face each other. When they part again, the neck stretches the facing sides until it snaps, and they spring back with a ripple, like drops of water. Glass that comes or goes within the spacing splits off its neighbour or springs back into it. Glass further away forms and fades on its own. Icons and labels on the glass move and fade with it.
+
+```rust
+use rust_glass::prelude::*;
+
+fn tools(ui: &mut Ui, editing: bool) {
+    GlassContainer::new("tools").spacing(20.0).show(ui, |ui| {
+        ui.horizontal(|ui| {
+            ui.add(Button::icon_only(Icon::Pencil));
+            if editing {
+                ui.add(Button::icon_only(Icon::Trash));
+            }
+            // One piece of glass around both buttons, at any distance.
+            GlassContainer::union(ui, "nav", |ui| {
+                ui.add(Button::icon_only(Icon::ChevronLeft));
+                ui.add(Button::icon_only(Icon::ChevronRight));
+            });
+        });
+    });
+}
+```
+
+Glass keeps its identity from frame to frame through the id its widget gives it. Set `Glass::id` on glass you paint yourself, and add glass that comes and goes after the glass that stays, so the ids of the rest stay the same.
+
+## How the glass is drawn
+
+1. The scene is drawn into a texture. Before a pass with glass, the area behind the glass is copied and scaled down into a chain of smaller copies for blurring.
+2. A shader computes the distance to the outline of each glass shape. Shapes of one element blend into each other only where their outlines face each other, so they stay round until they come close.
+3. Near the outline the shader samples the backdrop further inwards, along the curve of a rounded bevel. Red bends a little more than blue.
+4. Blur mixes two levels of the scaled copies, so its radius can animate smoothly. Large blurred glass draws its inside at half resolution.
+5. Rim light, edge, glow and shadow come from the same distance.
+6. Draws that do not overlap share a pass, so a page with dozens of glass elements needs only a few passes.
+7. Only the parts of the window that changed are drawn again, in up to four areas. The backdrops of every pass are kept for the next frame.
 
 ## Custom painting and your own widgets
 
@@ -625,7 +981,7 @@ fn drops(ui: &mut Ui, gap: f32) {
 
 ## Animation and repainting
 
-The window draws only when there is input or something asked for another frame. `ctx.animate` stores a spring under an id and asks for frames until it settles:
+The window draws only when there is input or something asked for another frame. `ctx.animate` stores a spring under an id and asks for frames until it settles. A value that comes back into view starts at its target:
 
 ```rust
 use rust_glass::prelude::*;
@@ -703,7 +1059,7 @@ fn status(ui: &mut Ui, info: &FrameInfo) {
 
 | Value | Meaning |
 | --- | --- |
-| `Auto` | The default for windows. Full quality, one step lower after three large frames over `Quality::AUTO_BUDGET_MS` (14 ms) of GPU time, and back up after 120 frames with plenty of room. Needs a GPU that can time frames. |
+| `Auto` | The default for windows. Full quality, one step lower after six large frames in a row over `Quality::AUTO_BUDGET_MS` (14 ms) of GPU time, and back up after 120 frames with plenty of room. The first frames after the window was idle do not count, as the GPU is still clocking up. Needs a GPU that can time frames. |
 | `Full` | Always full quality. `Headless` starts with it. |
 | `Reduced` | Glass casts no shadow, so it covers only its body. On integrated GPUs glass costs by the pixels it covers, so this saves the most: about 12 percent of a 4K frame on Intel UHD Graphics, and a fifth of opening a menu or a sheet. |
 | `Low` | Also no rainbow edges, no light spilled onto edges, and plain filtered blur. |
@@ -730,7 +1086,9 @@ The state of widgets that are not drawn is kept for five minutes and 1200 frames
 
 ## Keyboard, clipboard and links
 
-Tab and Shift+Tab move the focus, and scroll areas scroll to show the focused widget. Space and Enter press, arrow keys move sliders, segments and tabs.
+Tab and Shift+Tab move the focus, and scroll areas scroll to show the focused widget. Space and Enter press, arrow keys move sliders, segments, tabs and the color area of a color picker.
+
+Up or Down opens a focused menu button. In a menu, a combo box or a confirmation, the arrow keys, Home and End move between the rows, and typing goes to the row that starts with it. The focus stays in the popup and returns to its button when it closes. In an alert, Enter presses the primary button.
 
 ```rust
 use rust_glass::input::Key;
@@ -757,7 +1115,7 @@ fn quit(ctx: &mut Context) {
 }
 ```
 
-`take_key` consumes the press, so a widget drawn later does not see it. `ctx.input` also has the pointer position, buttons, scroll and typed text.
+`take_key` consumes the press, so a widget drawn later does not see it. A held key repeats; `key_once` is for actions that should happen once per press. `ctx.input` also has the pointer position, buttons, scroll and typed text.
 
 Text fields undo with Ctrl+Z and redo with Ctrl+Shift+Z or Ctrl+Y (Command on macOS). Typing undoes a word at a time, while paste, cut and deleting a selection are steps of their own. When the app changes the text itself, the history of that field starts over.
 

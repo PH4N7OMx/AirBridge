@@ -4,12 +4,28 @@
 use crate::animation::{POINTS, Spring, Tuning};
 use crate::color::Color;
 use crate::context::{Context, Id, Response};
-use crate::geometry::{Rect, Vec2, lerp, vec2};
+use crate::geometry::{Rect, Vec2, lerp, vec2, within};
+use crate::input::SLOP;
 use crate::material::{Corner, Glass};
 use crate::widgets::press::rubber_band;
 
-/// Where the thumb is being dragged, shared by the three controls. Positions
-/// are relative to `ox`.
+/// A thumb on its way to a value it was not dragged to.
+pub(crate) const TRAVEL: Tuning = Tuning::new(0.30, 0.82);
+/// A thumb under the finger.
+pub(crate) const FOLLOW: Tuning = Tuning::new(0.13, 0.90);
+
+/// The drag of a thumb in one frame.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct ThumbDrag {
+    /// Where the finger holds the thumb.
+    pub target: Option<f32>,
+    /// The press moved further than a tap may, even if it came back. Still
+    /// set in the frame it is released.
+    pub moved: bool,
+}
+
+/// Where the thumb is being dragged, shared by all controls with one.
+/// Positions are relative to `ox`.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn drag_target(
     ctx: &mut Context,
@@ -20,11 +36,12 @@ pub(crate) fn drag_target(
     lo: f32,
     hi: f32,
     limit: f32,
-) -> Option<f32> {
+) -> ThumbDrag {
     #[derive(Clone, Copy, Default)]
     struct Grab {
         off: f32,
         on: bool,
+        moved: bool,
     }
     let mut g: Grab = ctx.get(id);
     let mut out = None;
@@ -32,20 +49,22 @@ pub(crate) fn drag_target(
         && let Some(p) = r.pointer
     {
         if r.pressed {
-            g = Grab { off: 0.0, on: true };
+            g = Grab { off: 0.0, on: true, moved: false };
             if (p.x - ox - pos).abs() < limit * 2.5 {
                 g.off = p.x - ox - pos;
             }
         }
+        g.moved |= (p.x - ctx.input.press_origin.x).abs() > SLOP;
         if g.on {
             let x = p.x - ox - g.off;
-            out = Some(x.clamp(lo, hi) + rubber_band(x - x.clamp(lo, hi), limit));
+            let inside = within(x, lo, hi);
+            out = Some(inside + rubber_band(x - inside, limit));
         }
     } else {
         g.on = false;
     }
     ctx.set(id, g);
-    out
+    ThumbDrag { target: out, moved: g.moved }
 }
 
 /// State of a thumb. Positions are relative to the control, so moving the
@@ -55,9 +74,14 @@ pub struct Thumb {
     /// Center along the axis of travel, from the left edge of the control.
     pub pos: Spring,
     pub lift: Spring,
-    /// Follows the velocity; its own rate of change is the smoothed
-    /// acceleration that shapes the drop.
+    /// Follows the speed; its own rate of change is the smoothed change of
+    /// speed that shapes the drop. Speed has no direction, so a drop that
+    /// speeds up stretches along its path and one that stops squeezes against
+    /// it the same way whichever way it travels.
     chase: Spring,
+    /// The ends of its travel and the number of stops in the last frame.
+    span: (f32, f32),
+    stops: usize,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -166,12 +190,15 @@ impl Thumb {
         let lift = self.lift.value.max(0.0);
         let base = rest.lerp(lifted, lift);
         // The chase is a speed in points per second and shows only through
-        // its rate of change, as a stretch. It stops once what is left of it
-        // changes the size by less than its precision in points.
+        // its rate of change: speeding up stretches the drop along its path,
+        // slowing down squeezes it, as if it ran into a wall. It follows the
+        // speed rather than the signed velocity, so the shape is the mirror
+        // image when the drop travels the other way. It stops once what is
+        // left of it changes the size by less than its precision in points.
         let stretch = base.x.max(base.y) * flex.amount / (flex.at * 1000.0) * (0.2 + 0.8 * lift.min(1.0));
         let rate = std::f32::consts::TAU / flex.chase.response.max(0.01);
         let precision = POINTS / (stretch * rate).max(1e-6);
-        moving |= self.chase.step_within(self.pos.velocity, flex.chase, dt, precision);
+        moving |= self.chase.step_within(self.pos.velocity.abs(), flex.chase, dt, precision);
         if moving {
             ctx.request_repaint();
         }
@@ -199,7 +226,7 @@ pub fn thumb_rect(ctx: &Context, center: Vec2, f: &ThumbFrame) -> Rect {
 pub fn thumb_glass(ctx: &Context, rect: Rect, f: &ThumbFrame, knob: Color, k: f32) -> Glass {
     let mut lens = ctx.theme.lens.scaled(k);
     // Less clear glass: a light veil and a calmer bend.
-    let veil = ctx.theme.tint_above_default() * 0.75;
+    let veil = ctx.theme.tint_amount() * 0.75;
     lens.light_range.0 = lerp(lens.light_range.0, 0.62, veil);
     lens.dark_range.0 = lerp(lens.dark_range.0, 0.30, veil);
     lens.refraction *= 1.0 - 0.35 * veil;
@@ -212,6 +239,7 @@ pub fn thumb_glass(ctx: &Context, rect: Rect, f: &ThumbFrame, knob: Color, k: f3
     rest.inner_glow = 0.0;
     rest.inner_shadow = 0.0;
     rest.dark_edge = 0.0;
+    rest.edge_sides = 0.0;
     rest.rim = 1.0;
     rest.rim_base = 0.3;
     rest.rim_width = 0.6 * k.max(1.0).sqrt();
@@ -220,6 +248,7 @@ pub fn thumb_glass(ctx: &Context, rect: Rect, f: &ThumbFrame, knob: Color, k: f3
     rest.shadow_radius = 9.0 * k;
     rest.shadow_y = 2.5 * k;
     rest.shadow_tint = 0.0;
+    rest.shadow_hollow = 0.0;
     rest.tint = Some(knob);
     rest.tint_follow = 0.0;
     let t = f.lift.clamp(0.0, 1.0);
@@ -230,12 +259,20 @@ pub fn thumb_glass(ctx: &Context, rect: Rect, f: &ThumbFrame, knob: Color, k: f3
     m.blur = lerp(9.0, lens.blur, (t * 1.1).min(1.0));
     let mut g = Glass::new(rect, Corner::Capsule, m);
     g.light_bend = f.bend;
-    g.darkness = ctx.theme.dark as u32 as f32;
     g
 }
 
-pub fn load_thumb(ctx: &mut Context, id: Id) -> Thumb {
-    ctx.get(id.with("droplet"))
+/// The thumb of the control `id`, which travels from `lo` to `hi` over
+/// `stops` places, 0 for any place between them. When the control changed
+/// its width, the thumb keeps its place in it: a layout is not a motion.
+pub fn load_thumb(ctx: &mut Context, id: Id, (lo, hi): (f32, f32), stops: usize) -> Thumb {
+    let mut d: Thumb = ctx.motion(id.with("droplet"));
+    let (from, to) = d.span;
+    if to > from && hi > lo && d.stops == stops && d.span != (lo, hi) {
+        d.pos.value = lo + (d.pos.value - from) * (hi - lo) / (to - from);
+    }
+    (d.span, d.stops) = ((lo, hi), stops);
+    d
 }
 pub fn store_thumb(ctx: &mut Context, id: Id, d: Thumb) {
     ctx.set(id.with("droplet"), d);
@@ -325,6 +362,31 @@ mod tests {
         assert!(hi.x < lifted.x * 1.25 && lo.y > lifted.y * 0.8, "{lo:?} {hi:?}");
         let settled = settled_at.unwrap_or(0);
         assert!(settled < 24, "settled after {settled} frames");
+    }
+
+    #[test]
+    fn mirrored_paths_give_the_same_shape() {
+        // A quick throw to the right and the same throw to the left.
+        let throw = |t: f32| 200.0 + 150.0 * (1.0 - (-t * 9.0).exp()) - 60.0 * (t * 4.0).sin();
+        let right = run(throw, 150);
+        let left = run(|t| 400.0 - throw(t), 150);
+        for (i, (a, b)) in right.iter().zip(&left).enumerate() {
+            assert!((*a - *b).length() < 1e-3, "frame {i}: {a:?} {b:?}");
+        }
+    }
+
+    #[test]
+    fn a_stop_squeezes_at_either_end() {
+        // Thrown at a wall on the right, then at a wall on the left: each stop
+        // makes the drop narrower and taller, never wider.
+        for to in [600.0, -200.0] {
+            let sizes = run(|t| if t < 0.25 { 200.0 + (to - 200.0) * t / 0.25 } else { to }, 90);
+            let after: Vec<Vec2> = sizes[16..40].to_vec();
+            let narrowest = after.iter().map(|s| s.x).fold(1e9, f32::min);
+            let widest = after.iter().map(|s| s.x).fold(0.0, f32::max);
+            assert!(narrowest < 50.0 * 0.95, "to {to}: {narrowest}");
+            assert!(widest - 50.0 < 50.0 - narrowest, "to {to}: {narrowest} {widest}");
+        }
     }
 
     #[test]

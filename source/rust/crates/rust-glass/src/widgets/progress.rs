@@ -6,7 +6,7 @@ use crate::accessibility::Role;
 use crate::animation::Tuning;
 use crate::color::Color;
 use crate::context::{Response, Sense};
-use crate::geometry::{Rect, Vec2, vec2};
+use crate::geometry::{Rect, Vec2, lerp, vec2};
 use crate::material::Corner;
 use crate::text::{TextStyle, Weight};
 use crate::ui::{Ui, Widget};
@@ -35,8 +35,8 @@ impl ProgressBar {
         self.tint = Some(color);
         self
     }
-    /// Sets the color of the unfilled track. The default is the strong fill
-    /// of the surface below.
+    /// Sets the color of the unfilled track. The default is the
+    /// [track color](crate::theme::Surface::track_color) of the surface below.
     pub fn track(mut self, color: Color) -> Self {
         self.track = Some(color);
         self
@@ -46,13 +46,13 @@ impl ProgressBar {
 impl Widget for ProgressBar {
     fn ui(self, ui: &mut Ui) -> Response {
         let w = ui.available_width().clamp(60.0, 460.0);
-        let r = ui.allocate_response(vec2(w, self.height), Sense::Hover);
+        let r = ui.allocate_response_min(vec2(w, self.height), vec2(60.0, self.height), Sense::Hover);
         if let Some(n) = ui.access(r.id, Role::ProgressIndicator, r.rect) {
             n.numeric(self.value.clamp(0.0, 1.0) as f64, 0.0, 1.0, None);
         }
         let v = ui.ctx.animate(r.id, self.value.clamp(0.0, 1.0), Tuning::new(0.5, 1.0));
         let fill = self.tint.unwrap_or(ui.ctx.theme.accent);
-        let track = self.track.unwrap_or(ui.surface.strong_fill_color());
+        let track = self.track.unwrap_or(ui.surface.track_color());
         let mut p = ui.painter();
         p.fill(r.rect, Corner::Capsule, track);
         if v > 0.0005 {
@@ -130,13 +130,13 @@ const MIN_GAUGE_LABEL: f32 = 7.0;
 
 impl Widget for Gauge<'_> {
     fn ui(self, ui: &mut Ui) -> Response {
-        let r = ui.allocate_response(Vec2::splat(self.size), Sense::Hover);
+        let r = ui.allocate_response_min(Vec2::splat(self.size), Vec2::splat(self.size), Sense::Hover);
         if let Some(n) = ui.access(r.id, Role::Meter, r.rect) {
             n.label(self.label).numeric(self.value.clamp(0.0, 1.0) as f64, 0.0, 1.0, None);
         }
         let v = ui.ctx.animate(r.id, self.value.clamp(0.0, 1.0), Tuning::new(0.6, 0.85));
         let radius = self.size * 0.5;
-        let w = self.thickness.unwrap_or(self.size * 0.11).clamp(1.0, radius * 0.6);
+        let w = self.thickness.unwrap_or(self.size * 0.11).min(radius * 0.6).max(1.0);
         let pad = self.padding.unwrap_or(self.size * 0.09).max(0.0);
         let room = (radius - w - pad).max(1.0);
         let l = fit_label(ui, self.label, self.label_size.unwrap_or(self.size * 0.22), room);
@@ -198,26 +198,38 @@ impl Spinner {
 
 impl Widget for Spinner {
     fn ui(self, ui: &mut Ui) -> Response {
-        let r = ui.allocate_response(Vec2::splat(self.size), Sense::Hover);
-        let t = ui.ctx.time as f32;
-        let c = ui.surface.text_color();
-        let n = 8;
-        let head = (t * 1.1).fract() * n as f32;
-        let mut p = ui.painter();
-        for i in 0..n {
-            let a = i as f32 / n as f32 * TAU - TAU / 4.0;
-            let dir = vec2(a.cos(), a.sin());
-            let age = (head - i as f32).rem_euclid(n as f32) / n as f32;
-            let k = self.size * 0.5;
-            p.line(
-                r.rect.center() + dir * k * 0.46,
-                r.rect.center() + dir * k * 0.86,
-                self.size * 0.10,
-                c.alpha(0.12 + 0.62 * (1.0 - age).powf(1.8)),
-            );
-        }
+        let r = ui.allocate_response_min(Vec2::splat(self.size), Vec2::splat(self.size), Sense::Hover);
+        let t = ui.ctx.time;
+        petals(ui, r.rect.center(), self.size, 0.0, |i| turning(t, i));
         ui.ctx.request_repaint();
         r
+    }
+}
+
+/// Petals of a spinner.
+pub(crate) const PETALS: usize = 8;
+
+/// Strength of petal `i` of a turning spinner. It moves on in steps, eight in
+/// 1.07 seconds, as on iOS 27.
+pub(crate) fn turning(time: f64, i: usize) -> f32 {
+    let head = (time * PETALS as f64 / 1.07) as i64;
+    let age = (head - i as i64).rem_euclid(PETALS as i64) as f32 / (PETALS - 1) as f32;
+    lerp(0.37, 0.05, age)
+}
+
+/// Draws the petals of a spinner, turned by `turn` radians. The first one is
+/// at the top.
+pub(crate) fn petals(ui: &mut Ui, center: Vec2, size: f32, turn: f32, ink: impl Fn(usize) -> f32) {
+    let color = ui.surface.text_color();
+    let k = size * 0.5;
+    let mut p = ui.painter();
+    for i in 0..PETALS {
+        let alpha = ink(i);
+        if alpha > 0.004 {
+            let a = i as f32 / PETALS as f32 * TAU - TAU / 4.0 + turn;
+            let dir = vec2(a.cos(), a.sin());
+            p.line(center + dir * k * 0.46, center + dir * k * 0.88, size * 0.12, color.alpha(alpha));
+        }
     }
 }
 

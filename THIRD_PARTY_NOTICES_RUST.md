@@ -53,7 +53,7 @@ subset from [kalibing/AirBridge](https://github.com/kalibing/AirBridge/blob/56f1
 Copyright 2014-2025 Adobe. SIL Open Font License 1.1.
 See `assets/fonts/LICENSE-SourceHanSans.txt`.
 
-The receiver window uses a vendored, locally modified copy of **rust-glass 0.4.0**
+The receiver window uses a vendored, locally modified copy of **rust-glass 0.5.0**
 (https://github.com/MasterKPG/rust-glass), MIT OR Apache-2.0, in
 `source/rust/crates/rust-glass` with both license texts. Through it the application
 uses wgpu, winit, cosmic-text, zeno, AccessKit and arboard (MIT OR Apache-2.0 and

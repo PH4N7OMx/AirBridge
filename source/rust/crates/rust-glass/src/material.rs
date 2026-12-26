@@ -25,6 +25,19 @@ pub enum Corner {
     },
     /// Circular corners of this radius, without the continuous curve.
     Circular(f32),
+    /// Corner radii along each axis and the exponent of the corner curve, as
+    /// [`Corner::resolve`] returns them. [`Corner::blend`] makes these.
+    Exact {
+        /// Extent of the corner curve along each axis, in points.
+        radius: Vec2,
+        /// Exponent of the corner curve. 2 is a circle.
+        power: f32,
+    },
+    /// Continuous corners with a radius of their own each: top left, top
+    /// right, bottom right and bottom left. [`Ui::concentric`](crate::Ui::concentric)
+    /// makes these when the corners sit at different distances from the
+    /// corners of their container.
+    Each([f32; 4]),
 }
 
 impl From<f32> for Corner {
@@ -60,7 +73,34 @@ impl Corner {
                 (Vec2::splat(lerp(r.min(half.x), want, k).max(0.01)), lerp(2.0, 2.83, k))
             }
             Corner::Circular(r) => (Vec2::splat(r.min(half.x)), 2.0),
+            Corner::Exact { radius, power } => (radius.min(size * 0.5).max(Vec2::splat(0.0)), power),
+            Corner::Each(radii) => Corner::Radius(radii.into_iter().fold(0.0, f32::max)).resolve(size),
         }
+    }
+
+    /// The radius of each corner as a share of the radius [`Self::resolve`]
+    /// returns, for the shaders: one byte per corner from top left to bottom
+    /// left, each holding how much smaller the corner is, so 0 keeps every
+    /// corner at the full radius.
+    pub(crate) fn packed(self) -> u32 {
+        let Corner::Each(radii) = self else { return 0 };
+        let largest = radii.into_iter().fold(0.0, f32::max);
+        if largest <= 0.0 {
+            return 0;
+        }
+        radii.iter().enumerate().fold(0, |bits, (i, r)| {
+            let less = (1.0 - (r / largest).clamp(0.0, 1.0)) * 255.0;
+            bits | ((less.round() as u32) << (8 * i))
+        })
+    }
+
+    /// Returns the corners part of the way, `t`, from `self` to `other` on a
+    /// rectangle of `size`, so one shape can turn into another without a
+    /// jump. At `t` 0 it draws exactly like `self`.
+    pub fn blend(self, other: Corner, t: f32, size: Vec2) -> Corner {
+        let (ra, pa) = self.resolve(size);
+        let (rb, pb) = other.resolve(size);
+        Corner::Exact { radius: ra.lerp(rb, t), power: lerp(pa, pb, t) }
     }
 }
 
@@ -93,15 +133,23 @@ pub struct Material {
     /// 0 separates colors evenly around the outline. At 1 only the corners
     /// do, with the order of the colors alternating from corner to corner.
     pub corner_dispersion: f32,
+    /// 0 separates colors along the bend, towards the middle. At 1 they part
+    /// along the outline, side by side, as in the tab selection of iOS 27.
+    pub across_dispersion: f32,
     /// Blur radius of the backdrop.
     pub blur: f32,
     /// Magnification of the backdrop. 1 shows it at its real size.
     pub magnify: f32,
-    /// Range the backdrop brightness is mapped to on light glass, as
-    /// `(darkest, brightest)`.
+    /// Brightness that black and white behind light glass turn into. Color
+    /// keeps its strength, see [`saturation`](Self::saturation).
     pub light_range: (f32, f32),
-    /// Range the backdrop brightness is mapped to on dark glass.
+    /// Brightness that black and white behind dark glass turn into.
     pub dark_range: (f32, f32),
+    /// How fast the brightness rises at the dark end of the range, on light
+    /// and on dark glass. When this is steeper than the range, dark content
+    /// keeps its contrast and bright content flattens out. When it is less
+    /// steep, bright content gets the contrast. 0 spreads the range evenly.
+    pub range_slope: (f32, f32),
     /// Color saturation of the backdrop. 1 keeps it unchanged.
     pub saturation: f32,
     /// Strength of the bright edge that catches the light.
@@ -111,13 +159,20 @@ pub struct Material {
     /// Part of the bright edge that shows all around, whatever the light
     /// direction.
     pub rim_base: f32,
-    /// Strength of the thin dark line just inside the outline.
+    /// Strength of the thin dark line along the outline: just inside it, or
+    /// around it with [`Material::edge_sides`].
     pub dark_edge: f32,
+    /// Where the dark line shows. At 0 it fades on the side away from the
+    /// light. At 1 it is strongest on the left and right edges, and the bright
+    /// edge sits evenly at the top and bottom, as iOS 27 draws buttons and
+    /// bars.
+    pub edge_sides: f32,
     /// Light from the surroundings that spills onto the edge.
     pub light_spill: f32,
     /// Glow on the side facing away from the light.
     pub inner_glow: f32,
-    /// Shade on the side facing the light.
+    /// Shade on the side facing the light. With [`Material::edge_sides`] it is
+    /// a soft ring inside the outline that lies a little lower than the glass.
     pub inner_shadow: f32,
     /// Opacity of the drop shadow.
     pub shadow: f32,
@@ -125,6 +180,11 @@ pub struct Material {
     pub shadow_radius: f32,
     /// Downward offset of the drop shadow.
     pub shadow_y: f32,
+    /// How hollow the drop shadow is. At 0 the whole body casts it. At 1 only
+    /// the edge does, as with clear glass that lets the light through: the
+    /// shadow is a soft ring that also shows inside the glass, below its top
+    /// edge.
+    pub shadow_hollow: f32,
     /// How much of the color of the light passing through the shadow carries,
     /// from 0 (gray) to 1.
     pub shadow_tint: f32,
@@ -155,22 +215,26 @@ impl Material {
         sideways: 0.0,
         dispersion: 0.10,
         corner_dispersion: 0.0,
+        across_dispersion: 0.0,
         blur: 4.2,
         magnify: 1.0,
-        light_range: (0.62, 1.0),
-        dark_range: (0.06, 0.52),
-        saturation: 1.45,
-        rim: 0.75,
+        light_range: (0.49, 0.992),
+        dark_range: (0.114, 0.585),
+        range_slope: (0.34, 0.92),
+        saturation: 1.12,
+        rim: 0.42,
         rim_width: 0.8,
         rim_base: 0.34,
-        dark_edge: 0.22,
-        light_spill: 0.18,
-        inner_glow: 0.16,
-        inner_shadow: 0.05,
-        shadow: 0.16,
-        shadow_radius: 16.0,
-        shadow_y: 6.0,
-        shadow_tint: 0.35,
+        dark_edge: 0.74,
+        edge_sides: 1.0,
+        light_spill: 0.0,
+        inner_glow: 0.4,
+        inner_shadow: 0.024,
+        shadow: 0.013,
+        shadow_radius: 5.8,
+        shadow_y: 6.5,
+        shadow_tint: 0.0,
+        shadow_hollow: 0.0,
         tint: None,
         tint_follow: 1.0,
         glass_tint_response: 1.0,
@@ -187,15 +251,23 @@ impl Material {
         blur: 0.5,
         light_range: (0.10, 1.0),
         dark_range: (0.04, 0.92),
-        saturation: 1.25,
+        range_slope: (0.0, 0.0),
+        saturation: 1.12,
         rim: 0.85,
+        dark_edge: 0.22,
+        edge_sides: 0.0,
+        light_spill: 0.18,
         inner_glow: 0.12,
         inner_shadow: 0.07,
+        shadow: 0.16,
+        shadow_radius: 16.0,
+        shadow_y: 6.0,
+        shadow_tint: 0.35,
         ..Material::REGULAR
     };
 
-    /// Menus, sheets, windows and panels: thicker, with a deeper shadow and
-    /// softer light.
+    /// Menus, sheets, windows and panels: thicker glass that bends and blurs
+    /// more, with the edge of [`Material::REGULAR`] and a soft shadow.
     pub const THICK: Material = Material {
         refraction: 34.0,
         depth: 26.0,
@@ -203,39 +275,40 @@ impl Material {
         outer_depth: 5.0,
         dispersion: 0.10,
         blur: 11.0,
-        light_range: (0.68, 1.0),
-        dark_range: (0.09, 0.44),
-        saturation: 1.6,
-        shadow: 0.26,
-        shadow_radius: 34.0,
-        shadow_y: 14.0,
-        light_spill: 0.26,
-        inner_glow: 0.10,
+        saturation: 1.2,
+        dark_range: (0.114, 0.44),
+        shadow: 0.126,
+        shadow_radius: 24.0,
+        shadow_y: 7.0,
+        shadow_tint: 0.35,
         ..Material::REGULAR
     };
 
     /// The lens a slider, switch or segment thumb turns into while it is held.
     pub const LENS: Material = Material {
-        refraction: 20.0,
-        depth: 9.4,
+        refraction: 17.4,
+        depth: 7.4,
         outer_refraction: 6.0,
         outer_depth: 1.6,
-        dispersion: 0.17,
+        dispersion: 0.0,
         blur: 0.0,
-        light_range: (0.15, 1.0),
-        dark_range: (0.06, 1.0),
-        saturation: 1.06,
-        rim: 1.0,
+        light_range: (0.09, 1.0),
+        dark_range: (0.083, 1.0),
+        range_slope: (0.0, 0.0),
+        saturation: 1.0,
+        rim: 0.35,
         rim_width: 0.75,
         rim_base: 0.06,
-        dark_edge: 0.92,
+        dark_edge: 0.8,
+        edge_sides: 1.0,
         light_spill: 0.0,
-        inner_glow: 0.20,
-        inner_shadow: 0.09,
-        shadow: 0.17,
-        shadow_radius: 9.0,
-        shadow_y: 5.0,
-        shadow_tint: 0.95,
+        inner_glow: 0.14,
+        inner_shadow: 0.0,
+        shadow: 0.1,
+        shadow_radius: 8.3,
+        shadow_y: 7.7,
+        shadow_tint: 0.0,
+        shadow_hollow: 1.0,
         glass_tint_response: 0.0,
         ..Material::REGULAR
     };
@@ -246,25 +319,28 @@ impl Material {
     pub const BLOB: Material = Material {
         refraction: 24.0,
         depth: 8.0,
+        sideways: 1.0,
         outer_refraction: 0.0,
         outer_depth: 2.0,
-        pinch: 6.0,
-        pinch_width: 26.0,
-        dispersion: 1.2,
-        corner_dispersion: 0.3,
+        pinch: 3.4,
+        pinch_width: 12.0,
+        dispersion: 0.8,
+        across_dispersion: 1.0,
         light_range: (0.0, 1.0),
         dark_range: (0.0, 1.0),
         saturation: 1.05,
         rim: 0.55,
         rim_width: 0.6,
         rim_base: 0.12,
-        dark_edge: 0.0,
+        dark_edge: 0.6,
+        edge_sides: 1.0,
         inner_glow: 0.05,
-        inner_shadow: 0.0,
-        shadow: 0.13,
-        shadow_radius: 11.0,
-        shadow_y: 5.0,
-        shadow_tint: 0.2,
+        inner_shadow: 0.067,
+        shadow: 0.067,
+        shadow_radius: 4.0,
+        shadow_y: 4.3,
+        shadow_tint: 0.0,
+        shadow_hollow: 0.0,
         ..Material::LENS
     };
 
@@ -277,9 +353,11 @@ impl Material {
         pinch: 0.0,
         sideways: 0.5,
         dispersion: 0.18,
+        across_dispersion: 0.0,
         corner_dispersion: 0.0,
         saturation: 1.0,
         inner_glow: 0.0,
+        inner_shadow: 0.0,
         shadow: 0.0,
         ..Material::BLOB
     };
@@ -294,15 +372,18 @@ impl Material {
             outer_depth: 0.1,
             pinch: 0.0,
             dispersion: 0.0,
+            across_dispersion: 0.0,
             corner_dispersion: 0.0,
             blur: radius,
             magnify: 1.0,
             light_range: (0.0, 1.0),
             dark_range: (0.0, 1.0),
+            range_slope: (0.0, 0.0),
             saturation: 1.0,
             rim: 0.0,
             rim_base: 0.0,
             dark_edge: 0.0,
+            edge_sides: 0.0,
             light_spill: 0.0,
             inner_glow: 0.0,
             inner_shadow: 0.0,
@@ -353,15 +434,18 @@ impl Material {
             sideways: l(self.sideways, o.sideways),
             dispersion: l(self.dispersion, o.dispersion),
             corner_dispersion: l(self.corner_dispersion, o.corner_dispersion),
+            across_dispersion: l(self.across_dispersion, o.across_dispersion),
             blur: l(self.blur, o.blur),
             magnify: l(self.magnify, o.magnify),
             light_range: l2(self.light_range, o.light_range),
             dark_range: l2(self.dark_range, o.dark_range),
+            range_slope: l2(self.range_slope, o.range_slope),
             saturation: l(self.saturation, o.saturation),
             rim: l(self.rim, o.rim),
             rim_width: l(self.rim_width, o.rim_width),
             rim_base: l(self.rim_base, o.rim_base),
             dark_edge: l(self.dark_edge, o.dark_edge),
+            edge_sides: l(self.edge_sides, o.edge_sides),
             light_spill: l(self.light_spill, o.light_spill),
             inner_glow: l(self.inner_glow, o.inner_glow),
             inner_shadow: l(self.inner_shadow, o.inner_shadow),
@@ -369,6 +453,7 @@ impl Material {
             shadow_radius: l(self.shadow_radius, o.shadow_radius),
             shadow_y: l(self.shadow_y, o.shadow_y),
             shadow_tint: l(self.shadow_tint, o.shadow_tint),
+            shadow_hollow: l(self.shadow_hollow, o.shadow_hollow),
             tint: match (self.tint, o.tint) {
                 (None, None) => None,
                 (Some(a), Some(b)) => Some(a.lerp(b, t)),
@@ -406,6 +491,91 @@ impl GlassShape {
     }
 }
 
+/// The shapes of one glass element. Up to two are kept inline, so most
+/// elements paint without a heap allocation. It derefs to a slice.
+#[derive(Clone, Debug)]
+pub struct GlassShapes {
+    len: usize,
+    inline: [GlassShape; 2],
+    /// Every shape once there are more than two.
+    more: Vec<GlassShape>,
+}
+
+impl GlassShapes {
+    const EMPTY: GlassShape = GlassShape { rect: Rect::NOTHING, corner: Corner::Radius(0.0), tint: None };
+
+    /// Creates an empty list.
+    pub const fn new() -> Self {
+        Self { len: 0, inline: [Self::EMPTY; 2], more: Vec::new() }
+    }
+    /// Adds a shape.
+    pub fn push(&mut self, shape: GlassShape) {
+        if self.len < 2 {
+            self.inline[self.len] = shape;
+        } else {
+            if self.len == 2 {
+                self.more.extend_from_slice(&self.inline);
+            }
+            self.more.push(shape);
+        }
+        self.len += 1;
+    }
+    /// Removes every shape and keeps the memory.
+    pub fn clear(&mut self) {
+        self.len = 0;
+        self.more.clear();
+    }
+}
+
+impl Default for GlassShapes {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl std::ops::Deref for GlassShapes {
+    type Target = [GlassShape];
+    fn deref(&self) -> &[GlassShape] {
+        if self.len > 2 { &self.more } else { &self.inline[..self.len] }
+    }
+}
+
+impl std::ops::DerefMut for GlassShapes {
+    fn deref_mut(&mut self) -> &mut [GlassShape] {
+        if self.len > 2 { &mut self.more } else { &mut self.inline[..self.len] }
+    }
+}
+
+impl FromIterator<GlassShape> for GlassShapes {
+    fn from_iter<I: IntoIterator<Item = GlassShape>>(iter: I) -> Self {
+        let mut list = Self::new();
+        iter.into_iter().for_each(|s| list.push(s));
+        list
+    }
+}
+
+impl Extend<GlassShape> for GlassShapes {
+    fn extend<I: IntoIterator<Item = GlassShape>>(&mut self, iter: I) {
+        iter.into_iter().for_each(|s| self.push(s));
+    }
+}
+
+impl From<Vec<GlassShape>> for GlassShapes {
+    fn from(shapes: Vec<GlassShape>) -> Self {
+        if shapes.len() > 2 {
+            Self { len: shapes.len(), inline: [Self::EMPTY; 2], more: shapes }
+        } else {
+            shapes.into_iter().collect()
+        }
+    }
+}
+
+impl<const N: usize> From<[GlassShape; N]> for GlassShapes {
+    fn from(shapes: [GlassShape; N]) -> Self {
+        shapes.into_iter().collect()
+    }
+}
+
 /// A glass element ready to paint with [`Painter::glass`](crate::Painter::glass).
 ///
 /// Call [`Context::prepare_glass`](crate::Context::prepare_glass) before
@@ -413,16 +583,20 @@ impl GlassShape {
 #[derive(Clone, Debug)]
 pub struct Glass {
     /// The shapes of the element. Usually one.
-    pub shapes: Vec<GlassShape>,
+    pub shapes: GlassShapes,
     /// The material.
     pub material: Material,
-    /// Distance in points at which neighbouring shapes start to merge.
+    /// Distance in points at which neighbouring shapes start to affect each
+    /// other. Shapes closer than half of it are bridged by a liquid neck
+    /// where their outlines face each other; the rest of their outline keeps
+    /// its shape.
     pub fuse: f32,
     /// How formed the element is, from 0 (absent) to 1. It scales the optics,
     /// not just the opacity, so glass appears by thickening.
     pub presence: f32,
-    /// 0 uses the light range of the material, 1 the dark range.
-    pub darkness: f32,
+    /// 0 is light glass, 1 dark glass. `None` follows
+    /// [`Theme::dark`](crate::Theme::dark).
+    pub darkness: Option<f32>,
     /// Extra shadow over busy content.
     pub shadow_boost: f32,
     /// Even brightening, used as press feedback.
@@ -433,29 +607,47 @@ pub struct Glass {
     /// touches, in points, and how strong the light is, from 0 to 1. Set by
     /// [`PressEffect::apply`](crate::widgets::press::PressEffect::apply).
     pub glow: Option<(Vec2, f32)>,
+    /// Who the element is inside a
+    /// [`GlassContainer`](crate::widgets::container::GlassContainer), so it
+    /// can morph from frame to frame. Without one it is the id given to
+    /// [`Context::prepare_glass`](crate::Context::prepare_glass), else its
+    /// place among the container's glass.
+    pub id: Option<crate::Id>,
     /// Measure the backdrop for this slot.
     pub(crate) stat_key: Option<u64>,
 }
 
 impl Glass {
+    /// The default of [`Glass::fuse`] and of the spacing of a
+    /// [`GlassContainer`](crate::widgets::container::GlassContainer), in
+    /// points.
+    pub const DEFAULT_FUSE: f32 = 12.0;
+
     /// Creates an element of one shape.
     pub fn new(rect: Rect, corner: impl Into<Corner>, material: Material) -> Self {
-        Self::group(vec![GlassShape::new(rect, corner)], material)
+        Self::group([GlassShape::new(rect, corner)], material)
     }
     /// Creates an element of several shapes that fuse where they come close.
-    pub fn group(shapes: Vec<GlassShape>, material: Material) -> Self {
+    /// Takes a `Vec`, an array or a [`GlassShapes`].
+    pub fn group(shapes: impl Into<GlassShapes>, material: Material) -> Self {
         Self {
-            shapes,
+            shapes: shapes.into(),
             material,
-            fuse: 12.0,
+            fuse: Glass::DEFAULT_FUSE,
             presence: 1.0,
-            darkness: 0.0,
+            darkness: None,
             shadow_boost: 0.0,
             brightness: 0.0,
             light_bend: 0.0,
             glow: None,
+            id: None,
             stat_key: None,
         }
+    }
+    /// Sets [`Glass::id`].
+    pub fn id(mut self, id: impl std::hash::Hash) -> Self {
+        self.id = Some(crate::Id::new(id));
+        self
     }
     /// Sets [`Glass::presence`].
     pub fn presence(mut self, presence: f32) -> Self {
@@ -474,7 +666,7 @@ impl Glass {
     }
     /// Sets [`Glass::darkness`].
     pub fn darkness(mut self, darkness: f32) -> Self {
-        self.darkness = darkness.clamp(0.0, 1.0);
+        self.darkness = Some(darkness.clamp(0.0, 1.0));
         self
     }
     /// Returns the rectangle around all shapes.

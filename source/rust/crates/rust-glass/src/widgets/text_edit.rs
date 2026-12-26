@@ -24,6 +24,8 @@ pub struct TextEdit<'a> {
     width: Option<f32>,
     clear_button: bool,
     align: TextAlign,
+    frame: bool,
+    style: Option<TextStyle>,
 }
 
 #[derive(Clone, Copy, Default, Debug)]
@@ -149,7 +151,20 @@ impl<'a> TextEdit<'a> {
             width: None,
             clear_button: false,
             align: TextAlign::Left,
+            frame: true,
+            style: None,
         }
+    }
+    /// Draws only the text, hint and caret: no box, padding or focus ring.
+    /// For a field inside glass of your own, such as a search field on a bar.
+    pub fn frameless(mut self) -> Self {
+        self.frame = false;
+        self
+    }
+    /// Sets the font. The default is the theme's body size.
+    pub fn style(mut self, style: TextStyle) -> Self {
+        self.style = Some(style);
+        self
     }
     /// Shows `hint` while the field is empty.
     pub fn hint(mut self, hint: &'a str) -> Self {
@@ -194,13 +209,14 @@ impl<'a> TextEdit<'a> {
 impl Widget for TextEdit<'_> {
     fn ui(self, ui: &mut Ui) -> Response {
         let multi = self.rows > 1;
-        let font = ui.ctx.theme.body_size;
+        let base = self.style.unwrap_or(TextStyle::new(ui.ctx.theme.body_size));
+        let font = base.size;
         let line = (font * 1.28).ceil();
         let h = if multi { line * self.rows as f32 + 22.0 } else { ui.ctx.theme.control_height };
         let w = self.width.unwrap_or_else(|| ui.available_width().clamp(80.0, 420.0));
-        let mut r = ui.allocate_response(vec2(w, h), Sense::Drag);
+        let mut r = ui.allocate_response_min(vec2(w, h), vec2(w.min(80.0), h), Sense::Drag);
         let id = r.id;
-        ui.ctx.focusable(id);
+        ui.focusable(id);
         let mut e: Edit = ui.ctx.get(id);
         let mut hist: History = ui.ctx.take(id.with("undo"));
         if hist.known.as_deref() != Some(self.text.as_str()) {
@@ -212,22 +228,26 @@ impl Widget for TextEdit<'_> {
             ui.ctx.cursor = Cursor::Text;
         }
         let corner = if multi { Corner::Radius(16.0) } else { Corner::Capsule };
-        let mut left = 14.0;
+        let pad = if self.frame { 14.0 } else { 0.0 };
+        let mut left = pad;
         if self.icon.is_some() {
             left += 22.0;
         }
         let show_clear = self.clear_button && !self.text.is_empty();
-        let right = if show_clear { 34.0 } else { 14.0 };
+        let right = if show_clear { pad + 20.0 } else { pad };
         let top = if multi { 11.0 } else { (h - line) * 0.5 };
         let inner = Rect {
             min: r.rect.min + vec2(left, top),
             max: r.rect.max - vec2(right, if multi { 11.0 } else { 0.0 }),
         };
-        let mut st = TextStyle::new(font);
+        let mut st = TextStyle { wrap: None, ..base };
         if multi {
             st = st.wrap(inner.width());
         }
 
+        // What a field takes, from the keyboard, the clipboard or a screen
+        // reader.
+        let allowed = |c: &char| !c.is_control() || (multi && *c == '\n');
         let before = self.text.clone();
         e.clamp(self.text);
         if r.pressed {
@@ -237,7 +257,7 @@ impl Widget for TextEdit<'_> {
         }
         if let Some(v) = ui.ctx.take_access_text(id) {
             hist.record(Kind::Other, self.text, &e, now);
-            *self.text = v;
+            *self.text = v.chars().filter(allowed).collect();
             e.cursor = self.text.len();
             e.anchor = e.cursor;
         }
@@ -245,8 +265,7 @@ impl Widget for TextEdit<'_> {
         let preedit = if r.focused && !self.password { ui.ctx.input.preedit.clone() } else { None };
         if r.focused && preedit.is_none() {
             let keys = ui.ctx.input.keys.clone();
-            let typed: String =
-                ui.ctx.input.text.chars().filter(|c| !c.is_control() || (multi && *c == '\n')).collect();
+            let typed: String = ui.ctx.input.text.chars().filter(allowed).collect();
             for (k, m) in keys {
                 e.blink = now;
                 let word = m.ctrl || m.alt;
@@ -423,10 +442,11 @@ impl Widget for TextEdit<'_> {
         let hov = ui.ctx.animate_bool(id.with("h"), r.hovered, Tuning::SNAP);
         let accent = ui.ctx.theme.accent;
         let mut s = ui.surface;
-        if ui.surface.is_glass() {
+        // A frameless field draws no box: the glass around it is the caller's.
+        if self.frame && ui.surface.is_glass() {
             let c = s.fill_color();
             ui.painter().fill(r.rect, corner, c.fade(1.0 + 0.4 * hov));
-        } else {
+        } else if self.frame {
             let mut m = ui.ctx.theme.regular;
             m.blur = m.blur.max(4.0);
             let mut g = Glass::new(r.rect, corner, m);
@@ -437,6 +457,7 @@ impl Widget for TextEdit<'_> {
         let origin = inner.min - off + vec2(indent(l.size.x), 0.0);
         let caret_on = r.focused && (composing.is_some() || ((now - e.blink) % 1.06) < 0.56);
         if r.focused {
+            ui.ctx.typing = Some(id);
             if r.held {
                 // Dragging past the edge scrolls a little every frame.
                 ui.ctx.request_repaint();
@@ -447,7 +468,9 @@ impl Widget for TextEdit<'_> {
                 ui.ctx.request_repaint_after(std::time::Duration::from_secs_f64(next.max(0.001)));
             }
             let c = origin + vec2(cx, cy);
-            ui.ctx.ime_area = Some(Rect { min: c, max: c + vec2(1.0, ch) });
+            if !self.password {
+                ui.ctx.ime_area = Some(Rect { min: c, max: c + vec2(1.0, ch) });
+            }
         }
         let hint = ui.layout_text(self.hint, &st);
         let old_clip = ui.clip;
@@ -505,7 +528,7 @@ impl Widget for TextEdit<'_> {
             p.fill(cr.shrink(1.5), Corner::Capsule, bg);
             p.icon(c, 12.0, Icon::Close, fg);
         }
-        if f > 0.01 {
+        if f > 0.01 && self.frame {
             ui.painter().stroke(r.rect.expand(2.0), corner, 2.0, accent.alpha(0.55 * f.clamp(0.0, 1.0)));
         }
         let role = if self.password {

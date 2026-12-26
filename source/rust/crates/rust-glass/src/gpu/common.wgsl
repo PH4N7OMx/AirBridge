@@ -16,7 +16,7 @@ struct Mask {
     invert: f32,
     feather: vec4f,     // left, top, right, bottom
     parent: u32,        // combined with this mask, 0 for none
-    pad0: u32,
+    corners: u32,       // see corner_share
     pad1: u32,
     pad2: u32,
 };
@@ -25,10 +25,19 @@ struct Mask {
 @group(0) @binding(1) var<storage, read> masks: array<Mask>;
 @group(0) @binding(2) var samp: sampler;
 
+// How much of the radius the corner of the quadrant of `p` keeps. `corners`
+// holds one byte per corner, top left to bottom left, with how much smaller
+// that corner is.
+fn corner_share(p: vec2f, corners: u32) -> f32 {
+    let k = vec4f(1.0) - unpack4x8unorm(corners);
+    let right = p.x >= 0.0;
+    return select(select(k.x, k.y, right), select(k.w, k.z, right), p.y >= 0.0);
+}
+
 // Signed distance and outward normal of a rounded rectangle with continuous
 // curvature corners (a superellipse of exponent `n`). x = distance, yz = normal.
-fn sd_squircle(p: vec2f, half: vec2f, r_in: vec2f, n: f32) -> vec3f {
-    let r = max(min(r_in, half), vec2f(0.001));
+fn sd_squircle(p: vec2f, half: vec2f, r_in: vec2f, n: f32, corners: u32) -> vec3f {
+    let r = max(min(r_in * corner_share(p, corners), half), vec2f(0.001));
     let s = select(vec2f(-1.0), vec2f(1.0), p >= vec2f(0.0));
     let q = abs(p) - (half - r);
     if (q.x > 0.0 && q.y > 0.0) {
@@ -57,7 +66,7 @@ fn one_mask(index: u32, p: vec2f) -> f32 {
     let m = masks[index - 1u];
     let c = (m.rect.xy + m.rect.zw) * 0.5;
     let h = (m.rect.zw - m.rect.xy) * 0.5;
-    let d = sd_squircle(p - c, h, m.radius, m.power).x;
+    let d = sd_squircle(p - c, h, m.radius, m.power, m.corners).x;
     var a = edge_aa(d);
     if (m.invert > 0.5) {
         a = 1.0 - a;
@@ -75,7 +84,7 @@ fn one_mask(index: u32, p: vec2f) -> f32 {
 fn mask_coverage(index: u32, p: vec2f) -> f32 {
     var a = 1.0;
     var i = index;
-    for (var depth = 0; depth < 8 && i != 0u && a > 0.0; depth++) {
+    while (i != 0u && a > 0.0) {
         a *= one_mask(i, p);
         i = masks[i - 1u].parent;
     }

@@ -1,7 +1,7 @@
 //! Glass panels and plain regions placed at a fixed rectangle.
 
 use crate::context::{Context, Id, Order, Sense};
-use crate::geometry::Rect;
+use crate::geometry::{Rect, Vec2};
 use crate::material::{Corner, Glass, Material};
 use crate::ui::Ui;
 
@@ -14,6 +14,7 @@ pub struct Panel {
     pad: f32,
     adaptive: bool,
     order: Order,
+    min_size: Option<Vec2>,
 }
 
 impl Panel {
@@ -27,6 +28,7 @@ impl Panel {
             pad: 14.0,
             adaptive: false,
             order: Order::Bar,
+            min_size: None,
         }
     }
     /// Sets the corners. The default is a radius of 28.
@@ -50,6 +52,13 @@ impl Panel {
         self.adaptive = true;
         self
     }
+    /// Sets the smallest size of the panel, for the window's minimum size
+    /// (see [`Context::min_window_size`]). By default it is what the content
+    /// takes with nothing going out of the panel, padding included.
+    pub fn min_size(mut self, size: Vec2) -> Self {
+        self.min_size = Some(size);
+        self
+    }
     /// Sets the layer order. The default is [`Order::Bar`].
     pub fn order(mut self, order: Order) -> Self {
         self.order = order;
@@ -66,8 +75,14 @@ impl Panel {
         let a = ctx.prepare_glass(self.id, &mut g, self.adaptive);
         ctx.painter(layer, Rect::EVERYTHING).glass(&g);
         let mut ui = Ui::new(ctx, layer, self.id, self.rect.shrink(self.pad));
+        // Content stays inside the panel.
+        ui.clip = self.rect;
         ui.surface = a.surface();
-        f(&mut ui)
+        ui.container_shape(self.rect, self.corner);
+        let out = f(&mut ui);
+        let min = self.min_size.unwrap_or(ui.minimum() + Vec2::splat(self.pad * 2.0));
+        ctx.report_container(self.id, self.rect, min);
+        out
     }
 }
 
@@ -76,5 +91,8 @@ pub fn region<R>(ctx: &mut Context, id: impl std::hash::Hash, rect: Rect, f: imp
     let id = Id::new(("region", Id::new(id).0));
     let layer = ctx.layer(id, Order::Content);
     let mut ui = Ui::new(ctx, layer, id, rect);
-    f(&mut ui)
+    let out = f(&mut ui);
+    let min = ui.minimum();
+    ctx.report_container(id, rect, min);
+    out
 }

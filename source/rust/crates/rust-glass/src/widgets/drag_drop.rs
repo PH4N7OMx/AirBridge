@@ -2,16 +2,15 @@
 //! glass plate and drop it on a target that accepts its payload type.
 
 use std::any::Any;
+use std::collections::HashMap;
 use std::hash::Hash;
 
-use crate::animation::{POINTS, Spring, SpringRect, Tuning};
+use crate::animation::{POINTS, Spring, SpringRect, Tuning, follow};
 use crate::context::{Cursor, Id, Order, Response, Sense};
 use crate::geometry::{Rect, Vec2, smoothstep, vec2};
+use crate::input::SLOP;
 use crate::material::{Corner, Glass};
 use crate::ui::Ui;
-
-/// Movement in points before a press turns into a drag.
-const SLOP: f32 = 6.0;
 
 /// The lift of a drag source: how far it has risen off the page, and where
 /// its lifted copy is.
@@ -134,7 +133,7 @@ impl Ui<'_> {
             Some(at) => {
                 if grab.carried && dt > 0.0 {
                     let v = (at.center() - grab.shape.rect().center()) / dt;
-                    grab.velocity = grab.velocity.lerp(v, 0.35);
+                    grab.velocity = grab.velocity.lerp(v, follow(0.35, dt));
                 } else {
                     grab.velocity = Vec2::ZERO;
                 }
@@ -231,8 +230,9 @@ impl Ui<'_> {
 
     /// A vertical list whose items can be dragged into a new order. While an
     /// item is dragged, the others move apart to show where it will land.
-    /// `T` is hashed for the id of each item, so equal items need something
-    /// that tells them apart. Returns `true` in the frame the order changed.
+    /// `T` is hashed for the id of each item, so an item keeps its state as
+    /// it moves. Equal items are told apart by their order among each other.
+    /// Returns `true` in the frame the order changed.
     ///
     /// ```
     /// # use rust_glass::prelude::*;
@@ -249,7 +249,17 @@ impl Ui<'_> {
         mut f: impl FnMut(&mut Ui, &T),
     ) -> bool {
         let list = self.make_id(id);
-        let ids: Vec<Id> = items.iter().map(|item| self.make_id((list, item))).collect();
+        // Equal items hash alike: number the later ones.
+        let mut seen: HashMap<Id, usize> = HashMap::with_capacity(items.len());
+        let ids: Vec<Id> = items
+            .iter()
+            .map(|item| {
+                let id = self.make_id((list, item));
+                let earlier = seen.entry(id).or_default();
+                *earlier += 1;
+                if *earlier == 1 { id } else { id.with(("again", *earlier - 1)) }
+            })
+            .collect();
         let dragged =
             self.ctx.dragged::<Reorder>().filter(|d| d.list == list && d.from < items.len()).map(|d| d.from);
         let mut state: ReorderState = self.ctx.get(list);

@@ -1,10 +1,12 @@
 //! Floating windows.
 
+use crate::accessibility::Role;
 use crate::animation::{Spring, Tuning};
 use crate::context::{Context, Id, Order, Sense};
 use crate::geometry::{Rect, Vec2, lerp, smoothstep, vec2};
 use crate::icon::Icon;
 use crate::material::{Corner, Glass};
+use crate::paint::Feather;
 use crate::text::{TextStyle, Weight};
 use crate::ui::Ui;
 use crate::widgets::press::PressEffect;
@@ -60,7 +62,7 @@ impl<'a> Window<'a> {
             folded: false,
         });
         let open = self.open.as_deref().copied().unwrap_or(true);
-        let tune = if open { Tuning::new(0.44, 0.70) } else { Tuning::new(0.26, 1.0) };
+        let tune = if open { Tuning::APPEAR } else { Tuning::LEAVE };
         if s.t.step(open as u32 as f32, ctx.tuning(tune), ctx.dt) {
             ctx.request_repaint();
         }
@@ -106,7 +108,9 @@ impl<'a> Window<'a> {
         g.material.shadow_y *= 1.0 + 0.3 * held;
         let a = ctx.prepare_glass(id, &mut g, false);
         let op = smoothstep(0.3, 0.9, k);
-        let title = ctx.text.layout(self.title, &TextStyle::new(14.0).weight(Weight::Semibold));
+        // The title stays between the buttons.
+        let style = TextStyle::new(14.0).weight(Weight::Semibold).truncate(self.width - 88.0);
+        let title = ctx.text.layout(self.title, &style);
         let surf = a.surface();
         let mut p = ctx.painter(layer, Rect::EVERYTHING);
         p.glass(&g);
@@ -122,6 +126,14 @@ impl<'a> Window<'a> {
         }
         for (cr, what) in spots {
             let res = ctx.interact(id.with(("btn", what)), cr, Rect::EVERYTHING, layer, Sense::Click);
+            ctx.focusable(res.id);
+            let (name, folded) = if what == 0 { ("Close", None) } else { ("Collapse", Some(s.folded)) };
+            if let Some(n) = ctx.access_node(res.id, Role::Button, cr, layer) {
+                n.label(name);
+                if let Some(folded) = folded {
+                    n.expanded(!folded);
+                }
+            }
             let gel = PressEffect::update(ctx, &res, 1.0);
             let mut p = ctx.painter(layer, Rect::EVERYTHING);
             p.opacity = op;
@@ -136,11 +148,25 @@ impl<'a> Window<'a> {
                     s.folded = !s.folded;
                 }
             }
+            if ctx.shows_focus(res.id) {
+                let accent = ctx.theme.accent;
+                let mut p = ctx.painter(layer, Rect::EVERYTHING);
+                p.stroke(gel.rect.expand(3.5), Corner::Capsule, 2.5, accent.alpha(0.85));
+            }
         }
         if s.fold.value < 0.995 {
             let inner = Rect { min: vec2(r.min.x + 18.0, r.min.y + bar_h), max: vec2(r.max.x - 18.0, 1.0e5) };
+            // Inside the rounded glass, also while it grows and shrinks, so
+            // content never shows a square corner past it.
+            let mask = ctx.painter(layer, Rect::EVERYTHING).add_mask(
+                body.shrink(1.0),
+                Corner::Radius(25.0),
+                false,
+                Feather::default(),
+            );
             let mut ui = Ui::new(ctx, layer, id, inner);
             ui.clip = Rect { min: body.min, max: vec2(body.max.x, r.min.y + h) };
+            ui.mask = mask;
             ui.surface = surf;
             ui.opacity = op * (1.0 - s.fold.value).clamp(0.0, 1.0);
             ui.enabled = open;

@@ -14,7 +14,7 @@
 
 use std::collections::HashMap;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU8, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 
 use bytemuck::{Pod, Zeroable};
 
@@ -24,9 +24,22 @@ use crate::text::{ATLAS_SIZE, SPRITE_ATLAS_SIZE, TextEngine};
 const SCENE_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgb10a2Unorm;
 const MIPS: u32 = 6;
 const PAD: u32 = 32;
-const MAX_PROBES: u64 = 512;
+/// Adaptive glass measured per frame before the buffers for it grow.
+const FIRST_PROBES: u64 = 512;
 const INFO_STRIDE: u64 = 256;
-const MAX_PASSES: u64 = 64;
+/// Passes with measured glass before the buffer for them grows.
+const FIRST_PASSES: u64 = 64;
+/// Levels of glass over glass. The overlap grid stores a level in a byte.
+const MAX_PASSES: u64 = 255;
+
+static PASSES_FULL: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Logs a warning the first time a limit is reached.
+fn warn_once(flag: &std::sync::atomic::AtomicBool, message: impl FnOnce() -> String) {
+    if !flag.swap(true, std::sync::atomic::Ordering::Relaxed) {
+        log::warn!("{}", message());
+    }
+}
 /// Format of the half resolution target. It needs a real alpha channel.
 const HALF_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba16Float;
 /// Glass blurred by at least this many pixels has a smooth inside, drawn at
@@ -34,17 +47,21 @@ const HALF_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba16Float;
 const HALF_BLUR: f32 = 6.0;
 /// The inside must be at least this large in pixels on both axes.
 const HALF_MIN: f32 = 64.0;
+/// Frames a backdrop is kept without glass that reads it, so a menu opened
+/// again soon finds it.
+const KEEP_LEVEL: u32 = 600;
+/// Drawn in place of an image that was removed or never had pixels: nothing.
+const NO_IMAGE: ImageId = ImageId(u32::MAX - 1);
 /// Shape kind of the inside of glass drawn at half resolution.
 const HALF_SHAPE: u32 = 6;
 
 /// Device and queue, shared by all windows.
 pub struct Gpu {
-    // Kept for as long as the device and its surfaces live.
-    #[allow(dead_code)]
     pub instance: wgpu::Instance,
     pub adapter: wgpu::Adapter,
     pub device: wgpu::Device,
     pub queue: wgpu::Queue,
+    lost: Arc<AtomicBool>,
 }
 
 impl Gpu {
@@ -91,7 +108,26 @@ impl Gpu {
             ..Default::default()
         }))
         .map_err(|e| format!("no graphics device: {e}"))?;
-        Ok(Self { instance, adapter, device, queue })
+        let lost = Arc::new(AtomicBool::new(false));
+        let flag = lost.clone();
+        device.set_device_lost_callback(move |reason, message| {
+            log::warn!("the graphics device is gone ({reason:?}): {message}");
+            flag.store(true, Ordering::Release);
+        });
+        // Everything made with a lost device fails until it is replaced. Any
+        // other error is a mistake in the renderer.
+        let flag = lost.clone();
+        device.on_uncaptured_error(Arc::new(move |e: wgpu::Error| {
+            assert!(flag.load(Ordering::Acquire), "wgpu error: {e}");
+            log::debug!("on a lost device: {e}");
+        }));
+        Ok(Self { instance, adapter, device, queue, lost })
+    }
+
+    /// Whether the device is gone, after a driver update, a crash of the
+    /// driver or an unplugged GPU. Nothing made with it works any more.
+    pub fn lost(&self) -> bool {
+        self.lost.load(Ordering::Acquire)
     }
 
     pub fn describe(&self) -> String {
@@ -158,9 +194,17 @@ impl Quality {
 }
 
 /// Frames in a row over the budget before [`Quality::Auto`] steps down.
-const AUTO_OVER: u32 = 3;
+const AUTO_OVER: u32 = 6;
 /// Frames in a row with room to spare before it steps back up.
 const AUTO_UNDER: u32 = 120;
+/// Timed frames after the window was idle that do not count: the GPU is
+/// still clocking up, and a frame that takes twice its time then says
+/// nothing about the content. Without it, nearly every animation that
+/// starts from rest would step down partway through and change the look
+/// of every edge.
+const AUTO_WARM: u32 = 15;
+/// Time between frames after which the GPU is taken to have clocked down.
+const AUTO_IDLE: std::time::Duration = std::time::Duration::from_millis(200);
 
 /// The automatic quality step: follows the GPU time of frames that redraw a
 /// large part of the window.
@@ -169,12 +213,29 @@ struct AutoQuality {
     step: u32,
     over: u32,
     under: u32,
+    /// Timed frames still to be skipped after the window was idle.
+    warm: u32,
+    last: Option<std::time::Instant>,
 }
 
 impl AutoQuality {
+    /// Notes that a frame is drawn at `now`. After a pause the next timed
+    /// frames are left out while the GPU clocks up.
+    fn frame(&mut self, now: std::time::Instant) {
+        if self.last.is_none_or(|t| now.duration_since(t) > AUTO_IDLE) {
+            self.warm = AUTO_WARM;
+            self.over = 0;
+        }
+        self.last = Some(now);
+    }
+
     /// Takes the time of one frame. Returns true when the step changed.
     fn feed(&mut self, ms: f32) -> bool {
         let budget = Quality::AUTO_BUDGET_MS;
+        if self.warm > 0 {
+            self.warm -= 1;
+            return false;
+        }
         if ms > budget {
             self.under = 0;
             self.over += 1;
@@ -272,6 +333,30 @@ fn add_capture(list: &mut Vec<Capture>, c: Capture) {
     list.push(c);
 }
 
+/// The texels of blur level `lod` that a capture from `lo` to `hi` (full size
+/// pixels, end excluded) along an axis of `size` pixels fills, end excluded.
+///
+/// The tent filter of a level reads one texel of the level before past each
+/// side of its 2 by 2 block. A texel whose filter reaches past the capture
+/// would take in what lies there: in a frame drawn in part, the finished
+/// picture of the last frame, glass and all. Such texels are left as they
+/// are, so every texel a capture writes depends only on what it captured and
+/// comes out the same in a frame drawn in part as in one drawn in full. The
+/// glass of the capture never reads them, since its reads reach four texels
+/// further than it samples. At the edge of the texture the sampler clamps,
+/// which is the same in both, so the level runs up to the edge there.
+fn level_span(lo: u32, hi: u32, size: u32, lod: u32) -> (u32, u32) {
+    let (mut lo, mut hi, mut size) = (lo, hi.min(size), size);
+    for _ in 0..lod {
+        let next = (size / 2).max(1);
+        // Texel x reads texels 2x - 1 to 2x + 2 of the level before.
+        lo = if lo == 0 { 0 } else { (lo + 1).div_ceil(2) };
+        hi = if hi >= size { next } else { hi.saturating_sub(1) / 2 };
+        size = next;
+    }
+    (lo, hi.max(lo))
+}
+
 /// The first level of the blur chain a glass element reads: 1 for glass
 /// blurred by enough that the shader never reads the sharp backdrop, and 0
 /// for clear glass. `probe` is the rectangle its backdrop is measured in, if
@@ -293,7 +378,16 @@ fn first_level(g: &GlassInst, probe: Option<[f32; 4]>) -> u32 {
 /// body it reads the backdrop.
 fn glass_reach(g: &GlassInst, b: &Px, probe: bool, ppp: f32) -> (u32, f32) {
     let half = (b.x1 - b.x0).min(b.y1 - b.y0) * 0.5;
+    // How far the lens moves a sample away from the pixel: the outward bend,
+    // the inner bend where its side flips, and the pinch, all spread by the
+    // rainbow of dispersion.
+    let bend = (g.outer_amount + g.inner_amount + 1.6 * g.pinch) * (1.0 + g.dispersion.abs());
     let mut r = g.blur;
+    if bend > 0.0 {
+        // Where the lens bends steeply the shader blurs by up to 6 pixels
+        // more, so the rim of clear glass does not alias.
+        r = r.max(6.0);
+    }
     if g.light_spill > 0.0 {
         r = r.max(14.0 * ppp);
     }
@@ -308,13 +402,11 @@ fn glass_reach(g: &GlassInst, b: &Px, probe: bool, ppp: f32) -> (u32, f32) {
         lod = lod.max(((b.x1 - b.x0).max(b.y1 - b.y0) / 8.0).log2().ceil().min(4.0));
     }
     let lod = lod.clamp(0.0, (MIPS - 1) as f32) as u32;
-    // How far the lens moves a sample away from the pixel: the outward bend,
-    // the inner bend where its side flips, and the pinch, all spread by the
-    // rainbow of dispersion.
-    let bend = (g.outer_amount + g.inner_amount + 1.6 * g.pinch) * (1.0 + g.dispersion.abs());
     // Four texels of the blur level: the blur chain reads a little past the
     // edge of a capture, and glass must not see what lies beyond it.
-    let reach = 4.0 * (1u32 << lod) as f32 + g.inner_height * 0.8 + bend + 6.0 * ppp;
+    // Glass that shrinks what it shows reads further out than its body.
+    let shrink = (b.x1 - b.x0).max(b.y1 - b.y0) * 0.5 * (1.0 / g.magnify.max(0.05) - 1.0).max(0.0);
+    let reach = 4.0 * (1u32 << lod) as f32 + g.inner_height * 0.8 + bend + shrink + 6.0 * ppp;
     (lod, reach)
 }
 
@@ -375,6 +467,78 @@ fn hash_bytes(h: u64, bytes: &[u8]) -> u64 {
 }
 
 const DAMAGE_TILE: f32 = 32.0;
+/// Most areas a frame is drawn again in.
+const MAX_AREAS: usize = 4;
+/// Two areas become one when that draws at most this much more than both.
+const JOIN: f32 = 1.25;
+
+/// The parts of the window to draw again, so two things that move far apart
+/// do not redraw everything between them. The areas are whole capture blocks
+/// and at least one block apart, so what is captured in one never reaches
+/// into another.
+#[derive(Clone, Copy, Debug, Default)]
+struct Areas {
+    list: [Option<Px>; MAX_AREAS],
+}
+
+impl Areas {
+    fn one(area: Px) -> Self {
+        let mut areas = Self::default();
+        areas.add(area);
+        areas
+    }
+    fn iter(&self) -> impl Iterator<Item = &Px> {
+        self.list.iter().flatten()
+    }
+    fn is_empty(&self) -> bool {
+        self.iter().next().is_none()
+    }
+    fn area(&self) -> f32 {
+        self.iter().map(Px::area).sum()
+    }
+    /// The rectangle around all of them.
+    fn bounds(&self) -> Px {
+        self.iter().fold(Px::NONE, |a, b| a.union(b))
+    }
+
+    /// Adds `r`, which is not empty, grown to whole blocks.
+    fn add(&mut self, r: Px) {
+        let mut r = r.align(PAD as f32);
+        loop {
+            // What it touches or nearly fills up together with it.
+            let near = |o: &Px| {
+                o.grow(PAD as f32).intersects(&r) || o.union(&r).area() <= JOIN * (o.area() + r.area())
+            };
+            if let Some(slot) = self.list.iter_mut().find(|s| s.as_ref().is_some_and(near)) {
+                r = r.union(&slot.take().unwrap());
+                continue;
+            }
+            if let Some(free) = self.list.iter_mut().find(|s| s.is_none()) {
+                *free = Some(r);
+                return;
+            }
+            // No room: join the one that wastes the least.
+            let waste = |o: &Px| o.union(&r).area() - o.area() - r.area();
+            let least = (0..MAX_AREAS)
+                .min_by(|&a, &b| {
+                    let of = |i: usize| self.list[i].as_ref().map_or(f32::MAX, waste);
+                    of(a).total_cmp(&of(b))
+                })
+                .unwrap_or(0);
+            if let Some(o) = self.list[least].take() {
+                r = r.union(&o);
+            }
+        }
+    }
+
+    /// Cuts the areas off at the edges of the window.
+    fn within(mut self, screen: &Px) -> Self {
+        for a in &mut self.list {
+            *a = a.map(|a| a.intersect(screen)).filter(|a| !a.empty());
+        }
+        self
+    }
+}
 
 /// Finds the part of the window that changed since the last frame, and the
 /// glass that has to read its backdrop again.
@@ -403,12 +567,6 @@ struct Damage {
     dirty: Vec<bool>,
     looks: Vec<u64>,
     moved: Vec<Px>,
-}
-
-/// The result of [`Damage::find`].
-struct Found {
-    /// The area to draw again, aligned to whole capture blocks.
-    area: Px,
 }
 
 impl Damage {
@@ -440,15 +598,9 @@ impl Damage {
         h
     }
 
-    /// Returns what to draw again, or `None` when nothing changed. The first
-    /// frame, and any after [`Self::valid`] was cleared, is drawn in full.
-    fn find(
-        &mut self,
-        data: &DrawData,
-        plan: &Plan,
-        screen: Px,
-        versions: &HashMap<u32, u64>,
-    ) -> Option<Found> {
+    /// Returns what to draw again, which is empty when nothing changed. The
+    /// first frame, and any after [`Self::valid`] was cleared, is drawn in full.
+    fn find(&mut self, data: &DrawData, plan: &Plan, screen: Px, versions: &HashMap<u32, u64>) -> Areas {
         let (w, h) = ((screen.x1 / DAMAGE_TILE).ceil() as usize, (screen.y1 / DAMAGE_TILE).ceil() as usize);
         if (w, h) != (self.w, self.h) {
             (self.w, self.h) = (w, h);
@@ -533,32 +685,38 @@ impl Damage {
         if !self.valid {
             self.valid = true;
             self.dirty = dirty;
-            return Some(Found { area: screen });
+            return Areas::one(screen).within(&screen);
         }
-        let mut area = Px::NONE;
-        for y in 0..h {
-            for x in 0..w {
-                if self.tiles[y * w + x] != self.prev[y * w + x] {
-                    let (fx, fy) = (x as f32 * DAMAGE_TILE, y as f32 * DAMAGE_TILE);
-                    area = area.union(&Px { x0: fx, y0: fy, x1: fx + DAMAGE_TILE, y1: fy + DAMAGE_TILE });
-                }
-            }
-        }
-        // Glass that reads again needs everything it reads drawn this frame.
+        let mut areas = Areas::default();
+        // Glass that reads again needs everything it reads drawn this frame,
+        // in one area.
         let mut i = 0;
         for pass in &plan.passes {
             for u in &pass.glass {
                 if dirty[i] {
-                    area = area.union(&u.reads).union(&u.drawn);
+                    areas.add(u.reads.union(&u.drawn));
                 }
                 i += 1;
             }
         }
         self.dirty = dirty;
-        if area.empty() {
-            return None;
+        // The changed tiles, a run in a row at a time.
+        for y in 0..h {
+            let changed = |x: usize| self.tiles[y * w + x] != self.prev[y * w + x];
+            let mut x = 0;
+            while x < w {
+                let start = x;
+                while x < w && changed(x) {
+                    x += 1;
+                }
+                if x > start {
+                    let (y0, y1) = (y as f32 * DAMAGE_TILE, (y + 1) as f32 * DAMAGE_TILE);
+                    areas.add(Px { x0: start as f32 * DAMAGE_TILE, y0, x1: x as f32 * DAMAGE_TILE, y1 });
+                }
+                x += 1;
+            }
         }
-        Some(Found { area: area.align(PAD as f32).intersect(&screen) })
+        areas.within(&screen)
     }
 }
 
@@ -721,12 +879,15 @@ struct Targets {
     half_group: wgpu::BindGroup,
     /// The backdrop of each pass with glass, by pass.
     levels: Vec<Option<Level>>,
+    /// Frames since each pass last had glass.
+    unused: Vec<u32>,
 }
 
 /// What the glass of one pass reads: the scene up to that pass, blurred into
 /// a mip chain.
 struct Level {
     backdrop: wgpu::Texture,
+    full: wgpu::TextureView,
     mip_views: Vec<wgpu::TextureView>,
     mip_groups: Vec<wgpu::BindGroup>,
     glass_group: wgpu::BindGroup,
@@ -797,11 +958,13 @@ pub struct Renderer {
     /// How often each image was updated in place, so the tiles that show it
     /// are drawn again.
     image_versions: HashMap<u32, u64>,
-    next_image: u32,
     targets: Option<Targets>,
     probes: wgpu::Buffer,
     stats: wgpu::Buffer,
     infos: wgpu::Buffer,
+    /// How many probes and passes the buffers above hold.
+    probe_room: u64,
+    pass_room: u64,
     readbacks: Vec<Readback>,
     timing: Option<Timing>,
     grid: Grid,
@@ -1027,9 +1190,8 @@ impl Renderer {
         let glasses = Growable::new(&device, "glasses", 128 * std::mem::size_of::<GlassInst>() as u64);
         let gshapes = Growable::new(&device, "gshapes", 256 * std::mem::size_of::<GShapeInst>() as u64);
         let masks = Growable::new(&device, "masks", 64 * std::mem::size_of::<MaskInst>() as u64);
-        let probes = buffer("probes", MAX_PROBES * 16, U::STORAGE | U::COPY_DST);
-        let stats = buffer("stats", MAX_PROBES * 8, U::STORAGE | U::COPY_SRC);
-        let infos = buffer("infos", MAX_PASSES * INFO_STRIDE, U::UNIFORM | U::COPY_DST);
+        let (probes, stats, readbacks) = Self::probe_buffers(&device, FIRST_PROBES);
+        let infos = Self::info_buffer(&device, FIRST_PASSES);
 
         let tex2d = |label: &str, size: u32, format| {
             device.create_texture(&wgpu::TextureDescriptor {
@@ -1052,14 +1214,6 @@ impl Renderer {
         let shape_group = Self::group4(&device, &shape_layout, &globals, &masks, &sampler, &[&shapes]);
         let glass_group =
             Self::group4(&device, &glass_layout, &globals, &masks, &sampler, &[&glasses, &gshapes]);
-
-        let readbacks = (0..3)
-            .map(|_| Readback {
-                buffer: buffer("stats readback", MAX_PROBES * 8, U::COPY_DST | U::MAP_READ),
-                keys: Vec::new(),
-                state: Arc::new(AtomicU8::new(0)),
-            })
-            .collect();
 
         let timing = device.features().contains(wgpu::Features::TIMESTAMP_QUERY).then(|| Timing {
             set: device.create_query_set(&wgpu::QuerySetDescriptor {
@@ -1104,12 +1258,13 @@ impl Renderer {
             atlas_group,
             images: HashMap::new(),
             image_versions: HashMap::new(),
-            next_image: 0,
             targets: None,
             probes,
             stats,
             infos,
             readbacks,
+            probe_room: FIRST_PROBES,
+            pass_room: FIRST_PASSES,
             timing,
             grid: Grid::default(),
             damage: Damage::default(),
@@ -1124,7 +1279,8 @@ impl Renderer {
             auto: AutoQuality::default(),
             frame_stats: FrameStats::default(),
         };
-        r.add_image(1, 1, &[255; 4]);
+        r.add_image(ImageId(0), 1, 1, &[255; 4]);
+        r.add_image(NO_IMAGE, 1, 1, &[0; 4]);
         r
     }
 
@@ -1170,9 +1326,17 @@ impl Renderer {
         device.create_bind_group(&wgpu::BindGroupDescriptor { label: None, layout, entries: &entries })
     }
 
-    /// Upload an RGBA8 image (not premultiplied).
-    pub fn add_image(&mut self, w: u32, h: u32, rgba: &[u8]) -> ImageId {
-        assert_eq!(rgba.len(), (w * h * 4) as usize, "image data does not match its size");
+    /// Uploads an RGBA8 image (not premultiplied) as `id`. One larger than
+    /// the GPU takes is stored at a smaller size.
+    pub fn add_image(&mut self, id: ImageId, w: u32, h: u32, rgba: &[u8]) {
+        let max = self.device.limits().max_texture_dimension_2d;
+        let mut smaller = None;
+        let (mut w, mut h) = (w, h);
+        while w > max || h > max {
+            let next = halve(smaller.as_deref().unwrap_or(rgba), w, h);
+            (w, h, smaller) = (next.0, next.1, Some(next.2));
+        }
+        let rgba = smaller.as_deref().unwrap_or(rgba);
         let levels = 32 - w.max(h).max(1).leading_zeros();
         let t = self.device.create_texture(&wgpu::TextureDescriptor {
             label: Some("image"),
@@ -1202,10 +1366,8 @@ impl Renderer {
                 resource: wgpu::BindingResource::TextureView(&t.create_view(&Default::default())),
             }],
         });
-        let id = self.next_image;
-        self.next_image += 1;
-        self.images.insert(id, (t, group));
-        ImageId(id)
+        self.images.insert(id.0, (t, group));
+        self.damage.valid = false;
     }
 
     /// Replaces the pixels of an image, keeping its id. The texture is made
@@ -1216,8 +1378,9 @@ impl Renderer {
         if id.0 == 0 || !self.images.contains_key(&id.0) || w == 0 || h == 0 {
             return;
         }
-        let fits = self.images[&id.0].0.usage().contains(wgpu::TextureUsages::COPY_DST) && self.images[&id.0].0.size()
-            == wgpu::Extent3d { width: w, height: h, depth_or_array_layers: 1 }
+        let fits = self.images[&id.0].0.usage().contains(wgpu::TextureUsages::COPY_DST)
+            && self.images[&id.0].0.size()
+                == wgpu::Extent3d { width: w, height: h, depth_or_array_layers: 1 }
             && self.images[&id.0].0.mip_level_count() == 1;
         if !fits {
             let t = self.device.create_texture(&wgpu::TextureDescriptor {
@@ -1245,8 +1408,10 @@ impl Renderer {
     }
 
     pub fn import_image(&mut self, id: ImageId, texture: wgpu::Texture) {
-        if id.0 == 0 { return; }
-        if self.images.get(&id.0).is_none_or(|(t,_)| t != &texture) {
+        if id.0 == 0 {
+            return;
+        }
+        if self.images.get(&id.0).is_none_or(|(t, _)| t != &texture) {
             let group = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
                 label: Some("video surface"),
                 layout: &self.image_layout,
@@ -1261,8 +1426,8 @@ impl Renderer {
     }
 
     pub fn remove_image(&mut self, id: ImageId) {
-        if id.0 != 0 {
-            self.images.remove(&id.0);
+        if id.0 != 0 && self.images.remove(&id.0).is_some() {
+            self.damage.valid = false;
             self.image_versions.remove(&id.0);
         }
     }
@@ -1393,6 +1558,7 @@ impl Renderer {
             half_view,
             half_group,
             levels: Vec::new(),
+            unused: Vec::new(),
         });
     }
 
@@ -1446,13 +1612,42 @@ impl Renderer {
                 resource: wgpu::BindingResource::TextureView(&full),
             }],
         });
-        let stats_group = d.create_bind_group(&wgpu::BindGroupDescriptor {
+        let stats_group = self.stats_group(&full);
+        let level = Level { backdrop, full, mip_views, mip_groups, glass_group, stats_group };
+        let t = self.targets.as_mut().expect("targets exist");
+        while t.levels.len() <= pass {
+            t.levels.push(None);
+            t.unused.push(0);
+        }
+        t.levels[pass] = Some(level);
+        // The new backdrop holds nothing: its glass must capture.
+        self.damage.valid = false;
+    }
+
+    /// Frees the backdrops of passes without glass for a while, such as those
+    /// of a menu that closed. Each takes as much memory as the window and a
+    /// third.
+    fn free_levels(&mut self, plan: &Plan) {
+        let Some(t) = &mut self.targets else { return };
+        for (pi, (level, unused)) in t.levels.iter_mut().zip(&mut t.unused).enumerate() {
+            let used = plan.passes.get(pi).is_some_and(|p| !p.glass.is_empty());
+            *unused = if used { 0 } else { unused.saturating_add(1) };
+            if *unused > KEEP_LEVEL {
+                *level = None;
+            }
+        }
+    }
+
+    /// Measures the adaptive glass of a backdrop: reads `backdrop` at the
+    /// probes and writes the stats.
+    fn stats_group(&self, backdrop: &wgpu::TextureView) -> wgpu::BindGroup {
+        self.device.create_bind_group(&wgpu::BindGroupDescriptor {
             label: Some("stats"),
             layout: &self.stats_layout,
             entries: &[
                 wgpu::BindGroupEntry { binding: 0, resource: self.probes.as_entire_binding() },
                 wgpu::BindGroupEntry { binding: 1, resource: self.stats.as_entire_binding() },
-                wgpu::BindGroupEntry { binding: 2, resource: wgpu::BindingResource::TextureView(&full) },
+                wgpu::BindGroupEntry { binding: 2, resource: wgpu::BindingResource::TextureView(backdrop) },
                 wgpu::BindGroupEntry { binding: 3, resource: wgpu::BindingResource::Sampler(&self.sampler) },
                 wgpu::BindGroupEntry {
                     binding: 4,
@@ -1463,14 +1658,66 @@ impl Renderer {
                     }),
                 },
             ],
-        });
-        let level = Level { backdrop, mip_views, mip_groups, glass_group, stats_group };
-        let t = self.targets.as_mut().expect("targets exist");
-        while t.levels.len() <= pass {
-            t.levels.push(None);
+        })
+    }
+
+    /// Buffers for `n` probes: their rectangles, their stats and three
+    /// copies of the stats to read back.
+    fn probe_buffers(device: &wgpu::Device, n: u64) -> (wgpu::Buffer, wgpu::Buffer, Vec<Readback>) {
+        use wgpu::BufferUsages as U;
+        let buffer = |label, size, usage| {
+            device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some(label),
+                size,
+                usage,
+                mapped_at_creation: false,
+            })
+        };
+        let readbacks = (0..3)
+            .map(|_| Readback {
+                buffer: buffer("stats readback", n * 8, U::COPY_DST | U::MAP_READ),
+                keys: Vec::new(),
+                state: Arc::new(AtomicU8::new(0)),
+            })
+            .collect();
+        (
+            buffer("probes", n * 16, U::STORAGE | U::COPY_DST),
+            buffer("stats", n * 8, U::STORAGE | U::COPY_SRC),
+            readbacks,
+        )
+    }
+
+    /// The buffer with what the measure of each of `n` passes needs to know.
+    fn info_buffer(device: &wgpu::Device, n: u64) -> wgpu::Buffer {
+        device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("infos"),
+            size: n * INFO_STRIDE,
+            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        })
+    }
+
+    /// Grows the buffers that measure adaptive glass to hold `probes` probes
+    /// over `passes` passes. Measures still on their way back are dropped,
+    /// so the next frame is drawn in full and measures again.
+    fn grow_measures(&mut self, probes: u64, passes: u64) {
+        if probes <= self.probe_room && passes <= self.pass_room {
+            return;
         }
-        t.levels[pass] = Some(level);
-        // The new backdrop holds nothing: its glass must capture.
+        if probes > self.probe_room {
+            self.probe_room = probes.next_power_of_two();
+            (self.probes, self.stats, self.readbacks) = Self::probe_buffers(&self.device, self.probe_room);
+        }
+        if passes > self.pass_room {
+            self.pass_room = passes.next_power_of_two().min(MAX_PASSES);
+            self.infos = Self::info_buffer(&self.device, self.pass_room);
+        }
+        if let Some(mut t) = self.targets.take() {
+            for lv in t.levels.iter_mut().flatten() {
+                lv.stats_group = self.stats_group(&lv.full);
+            }
+            self.targets = Some(t);
+        }
         self.damage.valid = false;
     }
 
@@ -1544,7 +1791,15 @@ impl Renderer {
                         continue;
                     }
                     let (drawn_level, shade) = grid.query(&b);
-                    let level = drawn_level.max(shade).max(1).min(MAX_PASSES as u8 - 1);
+                    let wanted = drawn_level.max(shade).max(1);
+                    if wanted >= MAX_PASSES as u8 {
+                        warn_once(&PASSES_FULL, || {
+                            format!(
+                                "more than {MAX_PASSES} levels of glass over glass; the top ones share a pass"
+                            )
+                        });
+                    }
+                    let level = wanted.min(MAX_PASSES as u8 - 1);
                     // Later shapes stay on top of the visible part of the shadow.
                     let mut sh = body.grow(g.shadow_radius * 0.55);
                     sh.y1 += g.shadow_y;
@@ -1619,7 +1874,6 @@ impl Renderer {
         self.full_redraw = on;
     }
 
-    /// Measurements are still in flight.
     /// Draws the inside of large blurred glass at half resolution when `on`,
     /// the default.
     pub fn set_half_resolution(&mut self, on: bool) {
@@ -1645,12 +1899,14 @@ impl Renderer {
         if self.quality == Quality::Auto { self.auto.step } else { self.quality.step() }
     }
 
+    /// Measurements are still in flight.
     pub fn stats_pending(&self) -> bool {
         self.readbacks.iter().any(|r| r.state.load(Ordering::Acquire) != 0)
     }
 
     pub fn render(&mut self, data: &DrawData, target: &wgpu::TextureView, w: u32, h: u32) {
         self.set_quality(data.quality);
+        self.auto.frame(std::time::Instant::now());
         self.ensure_targets(w, h);
         let (dev, q) = (self.device.clone(), self.queue.clone());
         let tex = self.targets.as_ref().unwrap().tex;
@@ -1665,18 +1921,18 @@ impl Renderer {
                 self.ensure_level(pi);
             }
         }
+        self.free_levels(&plan);
         if self.full_redraw {
             self.damage.valid = false;
         }
-        let area = match self.damage.find(data, &plan, screen, &self.image_versions) {
-            Some(f) => f.area,
-            None => Px { x0: 0.0, y0: 0.0, x1: 0.0, y1: 0.0 },
-        };
+        let areas = self.damage.find(data, &plan, screen, &self.image_versions);
+        // Around all areas. Everything drawn is cut to each area in turn.
+        let area = areas.bounds();
         let dirty = std::mem::take(&mut self.damage.dirty);
         let mut sc = std::mem::take(&mut self.scratch);
-        let nothing = area.empty();
+        let nothing = areas.is_empty();
         let whole =
-            !nothing && area.x0 <= 0.0 && area.y0 <= 0.0 && area.x1 >= screen.x1 && area.y1 >= screen.y1;
+            areas.iter().any(|a| a.x0 <= 0.0 && a.y0 <= 0.0 && a.x1 >= screen.x1 && a.y1 >= screen.y1);
         // A part of the window is cleared by a rectangle in the clear color,
         // drawn first in the first pass.
         let clear = (!whole && !nothing).then(|| {
@@ -1694,7 +1950,7 @@ impl Renderer {
                 kind: 0,
                 mask: 0,
                 power: 2.0,
-                pad: 0.0,
+                corners: 0,
             });
             plan.shapes.len() as u32 - 1
         });
@@ -1737,7 +1993,7 @@ impl Renderer {
                     kind: HALF_SHAPE,
                     mask: g.mask,
                     power: 2.0,
-                    pad: 0.0,
+                    corners: 0,
                 });
             }
         }
@@ -1762,9 +2018,10 @@ impl Renderer {
                 if !again || nothing {
                     continue;
                 }
-                add_capture(caps, Capture { rect: u.reads.intersect(&area), first: u.first.min(u.lod) });
+                // All it reads is in one of the areas.
+                add_capture(caps, Capture { rect: u.reads, first: u.first.min(u.lod) });
                 lod = lod.max(u.lod);
-                if u.probe != u32::MAX && probe_list.len() < MAX_PROBES as usize {
+                if u.probe != u32::MAX {
                     probe_list.push(u.probe);
                 }
             }
@@ -1774,6 +2031,7 @@ impl Renderer {
             lods.push(lod);
             probe_ranges.push(first..probe_list.len() as u32);
         }
+        self.grow_measures(probe_list.len() as u64, plan.passes.len() as u64);
 
         let masks_new = self.masks.write(&dev, &q, &data.masks);
         if self.shapes.write(&dev, &q, &plan.shapes) | masks_new {
@@ -1821,8 +2079,8 @@ impl Renderer {
 
         let passes = if nothing { &[][..] } else { &plan.passes[..] };
         infos.clear();
-        infos.resize(passes.len().min(MAX_PASSES as usize) * INFO_STRIDE as usize, 0);
-        for (i, r) in probe_ranges.iter().take(passes.len().min(MAX_PASSES as usize)).enumerate() {
+        infos.resize(passes.len() * INFO_STRIDE as usize, 0);
+        for (i, r) in probe_ranges.iter().take(passes.len()).enumerate() {
             let info = StatInfo { tex_size, size, first: r.start, pad: [0; 3] };
             let at = i * INFO_STRIDE as usize;
             infos[at..at + std::mem::size_of::<StatInfo>()].copy_from_slice(bytemuck::bytes_of(&info));
@@ -1840,15 +2098,15 @@ impl Renderer {
             gpu_ms: self.frame_stats.gpu_ms,
             gpu_ms_last: self.frame_stats.gpu_ms_last,
             captured_px: 0,
-            redrawn_px: if nothing { 0 } else { area.area() as u64 },
+            redrawn_px: areas.area() as u64,
             quality: Quality::from_step(self.quality_step()),
         };
-        // Everything is drawn inside the changed area only.
-        let scissor = {
-            let x0 = (area.x0.max(0.0) as u32).min(t.tex.0);
-            let y0 = (area.y0.max(0.0) as u32).min(t.tex.1);
-            let x1 = (area.x1.max(0.0).ceil() as u32).min(t.tex.0);
-            let y1 = (area.y1.max(0.0).ceil() as u32).min(t.tex.1);
+        // Everything is drawn inside the changed areas only.
+        let scissor = |a: &Px| {
+            let x0 = (a.x0.max(0.0) as u32).min(t.tex.0);
+            let y0 = (a.y0.max(0.0) as u32).min(t.tex.1);
+            let x1 = (a.x1.max(0.0).ceil() as u32).min(t.tex.0);
+            let y1 = (a.y1.max(0.0).ceil() as u32).min(t.tex.1);
             (x0, y0, x1.saturating_sub(x0).max(1), y1.saturating_sub(y0).max(1))
         };
 
@@ -1911,17 +2169,16 @@ impl Renderer {
                                     if scene { &t.present_group } else { &lv.mip_groups[lod as usize - 1] };
                                 rp.set_bind_group(0, src, &[]);
                             }
-                            rp.set_scissor_rect(
-                                x0 >> lod,
-                                y0 >> lod,
-                                ((x1 - x0) >> lod).max(1),
-                                ((y1 - y0) >> lod).max(1),
-                            );
-                            rp.draw(0..3, 0..1);
+                            let (sx0, sx1) = level_span(x0, x1, t.tex.0, lod);
+                            let (sy0, sy1) = level_span(y0, y1, t.tex.1, lod);
+                            if sx1 > sx0 && sy1 > sy0 {
+                                rp.set_scissor_rect(sx0, sy0, sx1 - sx0, sy1 - sy0);
+                                rp.draw(0..3, 0..1);
+                            }
                         }
                     }
                     let probes = probe_ranges[pi].clone();
-                    if !probes.is_empty() && pi < MAX_PASSES as usize {
+                    if !probes.is_empty() {
                         let mut cp = enc.begin_compute_pass(&Default::default());
                         cp.set_pipeline(&self.stats_pipe);
                         cp.set_bind_group(0, &lv.stats_group, &[(pi as u64 * INFO_STRIDE) as u32]);
@@ -1934,11 +2191,7 @@ impl Renderer {
             let halves = level.is_some() && p.glass.iter().any(|u| half_shapes[u.index as usize] != u32::MAX);
             if halves {
                 let (hw, hh) = (t.tex.0 / 2, t.tex.1 / 2);
-                let x0 = ((area.x0 - 6.0).max(0.0) as u32 / 2).min(hw);
-                let y0 = ((area.y0 - 6.0).max(0.0) as u32 / 2).min(hh);
-                let x1 = ((area.x1 + 6.0).max(0.0) as u32).div_ceil(2).min(hw);
-                let y1 = ((area.y1 + 6.0).max(0.0) as u32).div_ceil(2).min(hh);
-                if x1 > x0 && y1 > y0 {
+                if hw > 0 && hh > 0 {
                     let mut rp = enc.begin_render_pass(&wgpu::RenderPassDescriptor {
                         label: Some("half"),
                         color_attachments: &[Some(wgpu::RenderPassColorAttachment {
@@ -1949,15 +2202,24 @@ impl Renderer {
                         })],
                         ..Default::default()
                     });
-                    rp.set_scissor_rect(x0, y0, x1 - x0, y1 - y0);
                     rp.set_pipeline(&self.half_pipe);
                     rp.set_bind_group(0, &self.glass_group, &[]);
                     if let Some(lv) = level {
                         rp.set_bind_group(1, &lv.glass_group, &[]);
                     }
-                    for u in &p.glass {
-                        if half_shapes[u.index as usize] != u32::MAX {
-                            rp.draw(0..4, u.index..u.index + 1);
+                    for a in areas.iter() {
+                        let x0 = ((a.x0 - 6.0).max(0.0) as u32 / 2).min(hw);
+                        let y0 = ((a.y0 - 6.0).max(0.0) as u32 / 2).min(hh);
+                        let x1 = ((a.x1 + 6.0).max(0.0) as u32).div_ceil(2).min(hw);
+                        let y1 = ((a.y1 + 6.0).max(0.0) as u32).div_ceil(2).min(hh);
+                        if x1 <= x0 || y1 <= y0 {
+                            continue;
+                        }
+                        rp.set_scissor_rect(x0, y0, x1 - x0, y1 - y0);
+                        for u in &p.glass {
+                            if half_shapes[u.index as usize] != u32::MAX && u.drawn.intersects(a) {
+                                rp.draw(0..4, u.index..u.index + 1);
+                            }
                         }
                     }
                 }
@@ -1986,58 +2248,61 @@ impl Renderer {
                 },
                 ..Default::default()
             });
-            rp.set_scissor_rect(scissor.0, scissor.1, scissor.2, scissor.3);
             let mut mode = 0;
-            if let (0, Some(c)) = (pi, clear)
-                && let Some((_, g)) = self.images.get(&0)
-            {
-                mode = 1;
-                rp.set_pipeline(&self.shape_pipe);
-                rp.set_bind_group(0, &self.shape_group, &[]);
-                rp.set_bind_group(1, &self.atlas_group, &[]);
-                rp.set_bind_group(2, g, &[]);
-                rp.draw(0..4, c..c + 1);
-            }
-            for item in &p.items {
-                match *item {
-                    Item::Shapes { start, end, image } => {
-                        if mode != 1 {
-                            mode = 1;
-                            rp.set_pipeline(&self.shape_pipe);
-                            rp.set_bind_group(0, &self.shape_group, &[]);
-                            rp.set_bind_group(1, &self.atlas_group, &[]);
-                        }
-                        let img = self.images.get(&image.0).or_else(|| self.images.get(&0));
-                        if let Some((_, g)) = img {
-                            rp.set_bind_group(2, g, &[]);
-                            rp.draw(0..4, start..end);
-                        }
-                    }
-                    Item::Glass(index) => {
-                        let g = &data.glasses[index as usize];
-                        let vis = Px::new(g.bounds).intersect(&Px::new(g.clip)).intersect(&area);
-                        let Some(lv) = level else { continue };
-                        if vis.empty() {
-                            continue;
-                        }
-                        let half = half_shapes[index as usize];
-                        if half != u32::MAX {
+            for area in areas.iter() {
+                let (sx, sy, sw, sh) = scissor(area);
+                rp.set_scissor_rect(sx, sy, sw, sh);
+                if let (0, Some(c)) = (pi, clear)
+                    && let Some((_, g)) = self.images.get(&0)
+                {
+                    mode = 1;
+                    rp.set_pipeline(&self.shape_pipe);
+                    rp.set_bind_group(0, &self.shape_group, &[]);
+                    rp.set_bind_group(1, &self.atlas_group, &[]);
+                    rp.set_bind_group(2, g, &[]);
+                    rp.draw(0..4, c..c + 1);
+                }
+                for item in &p.items {
+                    match *item {
+                        Item::Shapes { start, end, image } => {
                             if mode != 1 {
+                                mode = 1;
                                 rp.set_pipeline(&self.shape_pipe);
                                 rp.set_bind_group(0, &self.shape_group, &[]);
                                 rp.set_bind_group(1, &self.atlas_group, &[]);
                             }
-                            rp.set_bind_group(2, &t.half_group, &[]);
-                            rp.draw(0..4, half..half + 1);
-                            mode = 1;
+                            let img = self.images.get(&image.0).or_else(|| self.images.get(&NO_IMAGE.0));
+                            if let Some((_, g)) = img {
+                                rp.set_bind_group(2, g, &[]);
+                                rp.draw(0..4, start..end);
+                            }
                         }
-                        if mode != 2 {
-                            mode = 2;
-                            rp.set_pipeline(&self.glass_pipe);
-                            rp.set_bind_group(0, &self.glass_group, &[]);
-                            rp.set_bind_group(1, &lv.glass_group, &[]);
+                        Item::Glass(index) => {
+                            let g = &data.glasses[index as usize];
+                            let vis = Px::new(g.bounds).intersect(&Px::new(g.clip)).intersect(area);
+                            let Some(lv) = level else { continue };
+                            if vis.empty() {
+                                continue;
+                            }
+                            let half = half_shapes[index as usize];
+                            if half != u32::MAX {
+                                if mode != 1 {
+                                    rp.set_pipeline(&self.shape_pipe);
+                                    rp.set_bind_group(0, &self.shape_group, &[]);
+                                    rp.set_bind_group(1, &self.atlas_group, &[]);
+                                }
+                                rp.set_bind_group(2, &t.half_group, &[]);
+                                rp.draw(0..4, half..half + 1);
+                                mode = 1;
+                            }
+                            if mode != 2 {
+                                mode = 2;
+                                rp.set_pipeline(&self.glass_pipe);
+                                rp.set_bind_group(0, &self.glass_group, &[]);
+                                rp.set_bind_group(1, &lv.glass_group, &[]);
+                            }
+                            rp.draw(0..10, index..index + 1);
                         }
-                        rp.draw(0..10, index..index + 1);
                     }
                 }
             }
@@ -2095,7 +2360,7 @@ impl Renderer {
             arm(&r.buffer, &r.state);
         }
         if timed && let Some(tm) = &mut self.timing {
-            tm.large = area.area() >= screen.area() * 0.25;
+            tm.large = areas.area() >= screen.area() * 0.25;
             arm(&tm.read, &tm.state);
         }
         self.frame_stats = fs;
@@ -2110,13 +2375,13 @@ impl Renderer {
 /// Box filtered half size image.
 fn halve(src: &[u8], w: u32, h: u32) -> (u32, u32, Vec<u8>) {
     let (nw, nh) = ((w / 2).max(1), (h / 2).max(1));
-    let mut out = Vec::with_capacity((nw * nh * 4) as usize);
+    let mut out = Vec::with_capacity(nw as usize * nh as usize * 4);
     for y in 0..nh {
         for x in 0..nw {
             let (x0, y0) = ((x * 2).min(w - 1), (y * 2).min(h - 1));
             let (x1, y1) = ((x0 + 1).min(w - 1), (y0 + 1).min(h - 1));
             for c in 0..4 {
-                let at = |x: u32, y: u32| src[((y * w + x) * 4 + c) as usize] as u32;
+                let at = |x: u32, y: u32| src[(y as usize * w as usize + x as usize) * 4 + c] as u32;
                 out.push(((at(x0, y0) + at(x1, y0) + at(x0, y1) + at(x1, y1) + 2) / 4) as u8);
             }
         }
@@ -2128,9 +2393,25 @@ fn halve(src: &[u8], w: u32, h: u32) -> (u32, u32, Vec<u8>) {
 mod tests {
     use super::*;
 
+    #[test]
+    fn a_gone_device_is_noticed() {
+        let Ok(gpu) = Gpu::new(Gpu::instance(), None, false) else { return };
+        assert!(!gpu.lost());
+        gpu.device.destroy();
+        let _ = gpu.device.poll(wgpu::PollType::Poll);
+        assert!(gpu.lost());
+    }
+
+    #[test]
+    fn halving_keeps_the_average() {
+        let (w, h, out) = halve(&[0, 0, 0, 255, 200, 100, 0, 255], 2, 1);
+        assert_eq!((w, h, out), (1, 1, vec![100, 50, 0, 255]));
+    }
+
     fn glass_at(data: &mut DrawData, x: f32, probe: bool) {
         let mut g: GlassInst = Zeroable::zeroed();
         g.clip = [-1e6, -1e6, 1e6, 1e6];
+        g.magnify = 1.0;
         g.shape_start = data.gshapes.len() as u32;
         g.shape_count = 1;
         let mut s: GShapeInst = Zeroable::zeroed();
@@ -2179,13 +2460,16 @@ mod tests {
     fn automatic_quality_steps_down_on_slow_frames_and_back_up_with_room() {
         let mut q = AutoQuality::default();
         let over = Quality::AUTO_BUDGET_MS + 4.0;
-        // One slow frame is not enough.
-        assert!(!q.feed(over) && !q.feed(over));
+        // A few slow frames are not enough.
+        for _ in 1..AUTO_OVER {
+            assert!(!q.feed(over));
+        }
         assert!(q.feed(over));
         assert_eq!(q.step, 1);
         // A frame within the budget restarts the count.
-        q.feed(over);
-        q.feed(over);
+        for _ in 1..AUTO_OVER {
+            q.feed(over);
+        }
         q.feed(Quality::AUTO_BUDGET_MS - 1.0);
         assert!(!q.feed(over));
         // Frames with little room keep the step; plenty of room brings it back.
@@ -2196,6 +2480,25 @@ mod tests {
         let fast = Quality::AUTO_BUDGET_MS * 0.3;
         let ups = (0..AUTO_UNDER).filter(|_| q.feed(fast)).count();
         assert_eq!((ups, q.step), (1, 0));
+    }
+
+    #[test]
+    fn slow_frames_while_the_gpu_wakes_up_keep_full_quality() {
+        // The first frames after a pause take twice as long while the GPU
+        // clocks up. They must not step down, but slow frames after them do.
+        let mut q = AutoQuality::default();
+        let start = std::time::Instant::now();
+        let slow = Quality::AUTO_BUDGET_MS * 1.8;
+        for i in 0..AUTO_WARM {
+            q.frame(start + std::time::Duration::from_millis(16 * i as u64));
+            assert!(!q.feed(slow));
+        }
+        assert_eq!(q.step, 0);
+        let changed = (0..AUTO_OVER).filter(|_| q.feed(slow)).count();
+        assert_eq!((changed, q.step), (1, 1));
+        // A pause starts the warm up again.
+        q.frame(start + std::time::Duration::from_secs(5));
+        assert!(!(0..AUTO_WARM).any(|_| q.feed(slow)));
     }
 
     fn plan(d: &DrawData) -> Plan {
@@ -2305,7 +2608,7 @@ mod tests {
         let mut find = |d: &DrawData| {
             let found =
                 damage.find(d, &Renderer::plan(d, screen, &mut Grid::default()), screen, &HashMap::new());
-            found.map(|f| Seen { area: f.area, dirty: damage.dirty.clone() })
+            (!found.is_empty()).then(|| Seen { area: found.bounds(), dirty: damage.dirty.clone() })
         };
         // The first frame is drawn in full.
         let first = find(&frame(100.0)).unwrap();
@@ -2342,9 +2645,8 @@ mod tests {
         let mut versions = HashMap::new();
         let mut find = |versions: &HashMap<u32, u64>| {
             let d = frame();
-            damage
-                .find(&d, &Renderer::plan(&d, screen, &mut Grid::default()), screen, versions)
-                .map(|f| f.area)
+            let areas = damage.find(&d, &Renderer::plan(&d, screen, &mut Grid::default()), screen, versions);
+            (!areas.is_empty()).then(|| areas.bounds())
         };
         assert!(find(&versions).is_some());
         assert!(find(&versions).is_none(), "nothing changed");
@@ -2352,6 +2654,55 @@ mod tests {
         let area = find(&versions).expect("the new pixels must be drawn");
         assert!(area.x0 <= 100.0 && area.x1 >= 300.0 && area.x1 < 700.0, "{area:?}");
         assert!(find(&versions).is_none(), "the same version again");
+    }
+
+    #[test]
+    fn changes_far_apart_are_drawn_on_their_own() {
+        let screen = Px { x0: 0.0, y0: 0.0, x1: 2048.0, y1: 512.0 };
+        let frame = |by: f32| {
+            let mut d = DrawData { ppp: 1.0, ..Default::default() };
+            shape_at(&mut d, 100.0 + by, 10.0);
+            shape_at(&mut d, 1800.0 + by, 10.0);
+            d
+        };
+        let mut damage = Damage::default();
+        let mut find = |d: &DrawData| {
+            damage.find(d, &Renderer::plan(d, screen, &mut Grid::default()), screen, &HashMap::new())
+        };
+        find(&frame(0.0));
+        let areas = find(&frame(5.0));
+        assert_eq!(areas.iter().count(), 2, "{areas:?}");
+        assert!(areas.area() < areas.bounds().area() * 0.2);
+    }
+
+    #[test]
+    fn areas_stay_apart_and_cover_everything() {
+        // A fixed run of numbers that looks random.
+        let mut seed = 7u32;
+        let mut next = |n: u32| {
+            seed = seed.wrapping_mul(1_103_515_245).wrapping_add(12_345);
+            ((seed >> 16) % n) as f32
+        };
+        let screen = Px { x0: 0.0, y0: 0.0, x1: 1984.0, y1: 1216.0 };
+        for _ in 0..300 {
+            let mut areas = Areas::default();
+            let mut added = Vec::new();
+            for _ in 0..12 {
+                let (x0, y0) = (next(1900), next(1100));
+                let r = Px { x0, y0, x1: x0 + 1.0 + next(300), y1: y0 + 1.0 + next(200) }.intersect(&screen);
+                areas.add(r);
+                added.push(r);
+            }
+            let areas = areas.within(&screen);
+            for r in &added {
+                let holds = |a: &Px| a.union(r).area() == a.area();
+                assert!(areas.iter().any(holds), "{r:?} is in none of {areas:?}");
+            }
+            let list: Vec<&Px> = areas.iter().collect();
+            for (i, a) in list.iter().enumerate() {
+                assert!(list[i + 1..].iter().all(|b| !a.grow(PAD as f32).intersects(b)), "{areas:?}");
+            }
+        }
     }
 
     #[test]
@@ -2369,11 +2720,28 @@ mod tests {
         let mut find = |d: &DrawData| {
             let found =
                 damage.find(d, &Renderer::plan(d, screen, &mut Grid::default()), screen, &HashMap::new());
-            found.map(|f| Seen { area: f.area, dirty: damage.dirty.clone() })
+            (!found.is_empty()).then(|| Seen { area: found.bounds(), dirty: damage.dirty.clone() })
         };
         find(&frame(0.0));
         let changed = find(&frame(1.0)).unwrap();
         assert_eq!(changed.dirty, [false]);
+    }
+
+    #[test]
+    fn blur_levels_fill_only_what_the_capture_decides() {
+        // One texel in from each side inside the texture, per level.
+        assert_eq!(level_span(32, 96, 320, 1), (17, 47));
+        assert_eq!(level_span(32, 96, 320, 2), (9, 23));
+        // Every texel of a level reads only texels of the level before that
+        // were filled from the capture.
+        for lod in 1..MIPS {
+            let (lo, hi) = level_span(64, 256, 320, lod);
+            let (plo, phi) = level_span(64, 256, 320, lod - 1);
+            assert!(2 * lo > plo && 2 * (hi - 1) + 2 < phi, "level {lod}: {lo}..{hi} in {plo}..{phi}");
+        }
+        // The sampler clamps at the edges of the texture, so levels run up to them.
+        assert_eq!(level_span(0, 320, 320, 3), (0, 40));
+        assert_eq!(level_span(0, 64, 320, 1), (0, 31));
     }
 
     #[test]

@@ -9,7 +9,7 @@ use crate::color::Color;
 use crate::geometry::{Rect, Vec2, lerp, vec2};
 use crate::icon::Icon;
 use crate::material::{Corner, Glass, Material};
-use crate::text::{TextEngine, TextLayout};
+use crate::text::{MAX_RASTER_PX, TextEngine, TextLayout};
 
 #[repr(C)]
 #[derive(Clone, Copy, Pod, Zeroable, Debug)]
@@ -25,7 +25,8 @@ pub(crate) struct ShapeInst {
     pub kind: u32,
     pub mask: u32,
     pub power: f32,
-    pub pad: f32,
+    /// [`Corner::packed`].
+    pub corners: u32,
 }
 
 #[repr(C)]
@@ -38,7 +39,9 @@ pub(crate) struct MaskInst {
     pub feather: [f32; 4],
     /// Number of the mask this one is combined with. 0 is none.
     pub parent: u32,
-    pub pad: [u32; 3],
+    /// [`Corner::packed`].
+    pub corners: u32,
+    pub pad: [u32; 2],
 }
 
 #[repr(C)]
@@ -48,7 +51,8 @@ pub(crate) struct GShapeInst {
     pub half: [f32; 2],
     pub radius: [f32; 2],
     pub power: f32,
-    pub pad: f32,
+    /// [`Corner::packed`].
+    pub corners: u32,
     pub tint: [f32; 4],
 }
 
@@ -92,13 +96,24 @@ pub(crate) struct GlassInst {
     pub glow_pos: [f32; 2],
     pub glow: f32,
     pub glow_radius: f32,
+    pub edge_sides: f32,
+    pub face_slope: f32,
+    pub across: f32,
+    pub shadow_hollow: f32,
     /// The inside of the body drawn at half resolution, in pixels. Set by the
     /// renderer; empty when the glass is drawn at full resolution.
     pub interior: [f32; 4],
 }
 
+/// What black and white turn into on fully tinted glass, and how much color
+/// it keeps on light and on dark glass. Measured on the settings page of
+/// iOS 27.
+const TINTED_LIGHT: (f32, f32) = (0.689, 0.998);
+const TINTED_DARK: (f32, f32) = (0.145, 0.42);
+const TINTED_COLOR: (f32, f32) = (0.556, 0.42);
+
 const RRECT: u32 = 0;
-const GLYPH: u32 = 1;
+pub(crate) const GLYPH: u32 = 1;
 const SPRITE: u32 = 2;
 const IMAGE: u32 = 3;
 const ARC: u32 = 4;
@@ -123,6 +138,28 @@ pub(crate) struct LayerList {
     order: Vec<(bool, u32, ImageId)>,
 }
 
+impl LayerList {
+    /// Adds an empty glass draw to the end of the layer and returns its
+    /// index, for a container to fill in later.
+    pub(crate) fn reserve_glass(&mut self) -> u32 {
+        let slot = self.glasses.len() as u32;
+        self.order.push((true, slot, ImageId(0)));
+        self.glasses.push((GlassInst::zeroed(), None));
+        slot
+    }
+
+    fn clear(&mut self) {
+        self.shapes.clear();
+        self.glasses.clear();
+        self.order.clear();
+    }
+
+    /// The image the shape at `index` is drawn with.
+    pub(crate) fn image_of(&self, index: u32) -> ImageId {
+        self.order.iter().rev().find(|o| !o.0 && o.1 == index).map_or(ImageId(0), |o| o.2)
+    }
+}
+
 /// Flattened frame, consumed by the renderer.
 #[derive(Default)]
 pub(crate) struct DrawData {
@@ -140,25 +177,51 @@ pub(crate) struct DrawData {
     pub quality: crate::gpu::Quality,
 }
 
+/// Glass painted inside a [`GlassContainer`](crate::widgets::container::GlassContainer),
+/// set aside until the container has seen all of it.
+pub(crate) struct Collected {
+    pub glass: Glass,
+    pub layer: usize,
+    /// Index into the layer's glass list, kept free for the result.
+    pub slot: u32,
+    pub clip: Rect,
+    pub mask: u32,
+    pub opacity: f32,
+    /// The union the glass joins, from [`Paint::collect`].
+    pub union: Option<u64>,
+    /// Index into the layer's shapes where the content painted after the
+    /// glass starts: its icon or label.
+    pub content: u32,
+}
+
+/// The glass of one open container, and the union its content paints into.
+#[derive(Default)]
+pub(crate) struct Collector {
+    pub items: Vec<Collected>,
+    pub union: Option<u64>,
+}
+
 #[derive(Default)]
 pub(crate) struct Paint {
     pub ppp: f32,
     pub layers: Vec<LayerList>,
+    /// Open glass containers, innermost last. Glass painted while one is open
+    /// goes to it instead of the draw list.
+    pub collect: Vec<Collector>,
     pub data: DrawData,
     /// Global material adjustments, from the theme.
     pub glass_tint: f32,
     pub reduce_transparency: bool,
     pub increase_contrast: bool,
+    /// The theme is dark: glass that does not say otherwise is dark too.
+    pub dark: bool,
 }
 
 impl Paint {
     pub fn begin(&mut self, ppp: f32) {
         self.ppp = ppp;
-        for l in &mut self.layers {
-            l.shapes.clear();
-            l.glasses.clear();
-            l.order.clear();
-        }
+        self.collect.clear();
+        self.layers.iter_mut().for_each(LayerList::clear);
         let d = &mut self.data;
         d.shapes.clear();
         d.glasses.clear();
@@ -182,6 +245,10 @@ impl Paint {
             for &(is_glass, idx, image) in &l.order {
                 if is_glass {
                     let (g, key) = l.glasses[idx as usize];
+                    // A slot a container left empty.
+                    if g.shape_count == 0 {
+                        continue;
+                    }
                     let index = d.glasses.len() as u32;
                     d.glasses.push(g);
                     let probe = match key {
@@ -228,6 +295,208 @@ impl Paint {
     }
 }
 
+/// Where the paint of one layer stood at a moment, for
+/// [`Paint::transform_since`].
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct PaintMark {
+    layer: usize,
+    order: usize,
+    masks: usize,
+}
+
+impl Paint {
+    /// Marks how far `layer` is painted now.
+    pub(crate) fn mark(&mut self, layer: usize) -> PaintMark {
+        self.ensure_layer(layer);
+        PaintMark { layer, order: self.layers[layer].order.len(), masks: self.data.masks.len() }
+    }
+
+    /// Scales everything painted into the layer of `mark` since then by
+    /// `scale` around `from`, and moves `from` to `to`, all in pixels:
+    /// shapes, text, images and glass, with their clips and the masks made
+    /// for them. Glass that a container has not filled in yet is left as it
+    /// is.
+    pub(crate) fn transform_since(&mut self, mark: PaintMark, from: Vec2, to: Vec2, scale: f32) {
+        let s = scale;
+        let at = |x: f32, y: f32| [to.x + (x - from.x) * s, to.y + (y - from.y) * s];
+        let rect = |r: [f32; 4]| {
+            let (a, b) = (at(r[0], r[1]), at(r[2], r[3]));
+            [a[0], a[1], b[0], b[1]]
+        };
+        let first_mask = mark.masks as u32;
+        let mut masks: Vec<u32> = Vec::new();
+        let keep = |masks: &mut Vec<u32>, m: u32| {
+            if m > first_mask && !masks.contains(&m) {
+                masks.push(m);
+            }
+        };
+        let Paint { layers, data, .. } = self;
+        let l = &mut layers[mark.layer];
+        for &(is_glass, idx, _) in &l.order[mark.order.min(l.order.len())..] {
+            if is_glass {
+                let (g, _) = &mut l.glasses[idx as usize];
+                if g.shape_count == 0 {
+                    continue;
+                }
+                g.bounds = rect(g.bounds);
+                g.clip = rect(g.clip);
+                let o = at(g.origin[0], g.origin[1]);
+                g.origin = o;
+                let p = at(g.glow_pos[0], g.glow_pos[1]);
+                g.glow_pos = p;
+                for v in [
+                    &mut g.fuse,
+                    &mut g.inner_amount,
+                    &mut g.inner_height,
+                    &mut g.outer_amount,
+                    &mut g.outer_height,
+                    &mut g.blur,
+                    &mut g.rim_width,
+                    &mut g.pinch,
+                    &mut g.pinch_width,
+                    &mut g.shadow_radius,
+                    &mut g.shadow_y,
+                    &mut g.glow_radius,
+                ] {
+                    *v *= s;
+                }
+                let shapes = g.shape_start as usize..(g.shape_start + g.shape_count) as usize;
+                for sh in &mut data.gshapes[shapes] {
+                    sh.center = at(sh.center[0], sh.center[1]);
+                    sh.half = [sh.half[0] * s, sh.half[1] * s];
+                    sh.radius = [sh.radius[0] * s, sh.radius[1] * s];
+                }
+                keep(&mut masks, g.mask);
+            } else {
+                let sh = &mut l.shapes[idx as usize];
+                sh.rect = rect(sh.rect);
+                sh.clip = rect(sh.clip);
+                // The radius of an arc holds its angles.
+                if sh.kind != ARC {
+                    sh.radius = [sh.radius[0] * s, sh.radius[1] * s];
+                }
+                sh.stroke *= s;
+                sh.soft *= s;
+                keep(&mut masks, sh.mask);
+            }
+        }
+        // Masks made for the content, and the masks they are combined with
+        // that were made for it too.
+        let mut i = 0;
+        while i < masks.len() {
+            let parent = data.masks[masks[i] as usize - 1].parent;
+            keep(&mut masks, parent);
+            i += 1;
+        }
+        for m in masks {
+            let k = &mut data.masks[m as usize - 1];
+            k.rect = rect(k.rect);
+            k.radius = [k.radius[0] * s, k.radius[1] * s];
+            k.feather = k.feather.map(|f| f * s);
+        }
+    }
+}
+
+/// How far the lists that all layers point into were filled at a moment:
+/// the masks and the shapes of glass.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct ListMark {
+    masks: usize,
+    gshapes: usize,
+}
+
+/// What everything painted by a nested window is held to in the window
+/// around it.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct Inset {
+    pub layer: usize,
+    pub clip: Rect,
+    /// A mask of the outer window, 0 for none.
+    pub mask: u32,
+    pub opacity: f32,
+}
+
+impl Paint {
+    pub(crate) fn mark_all(&self) -> ListMark {
+        ListMark { masks: self.data.masks.len(), gshapes: self.data.gshapes.len() }
+    }
+
+    /// Starts a nested window over: empties its layers and drops what it
+    /// added to the shared lists since `mark`.
+    pub(crate) fn restart(&mut self, ppp: f32, mark: ListMark) {
+        self.ppp = ppp;
+        self.collect.clear();
+        self.layers.iter_mut().for_each(LayerList::clear);
+        self.data.masks.truncate(mark.masks);
+        self.data.gshapes.truncate(mark.gshapes);
+    }
+
+    /// Moves everything a nested window painted into its layers, from the
+    /// bottom up in `order`, into one layer of this window. `offset` is where
+    /// the nested window starts, in pixels.
+    pub(crate) fn absorb(
+        &mut self,
+        from: &mut Paint,
+        order: &[usize],
+        mark: ListMark,
+        inset: Inset,
+        offset: Vec2,
+    ) {
+        let Inset { layer, clip, mask, opacity } = inset;
+        let ppp = self.ppp;
+        let outer = [clip.min.x * ppp, clip.min.y * ppp, clip.max.x * ppp, clip.max.y * ppp];
+        let by = |r: [f32; 4]| [r[0] + offset.x, r[1] + offset.y, r[2] + offset.x, r[3] + offset.y];
+        let cut = |r: [f32; 4]| {
+            let r = by(r);
+            [r[0].max(outer[0]), r[1].max(outer[1]), r[2].min(outer[2]), r[3].min(outer[3])]
+        };
+        for m in &mut self.data.masks[mark.masks..] {
+            m.rect = by(m.rect);
+            if m.parent == 0 {
+                m.parent = mask;
+            }
+        }
+        for s in &mut self.data.gshapes[mark.gshapes..] {
+            s.center = [s.center[0] + offset.x, s.center[1] + offset.y];
+        }
+        self.ensure_layer(layer);
+        let into = &mut self.layers[layer];
+        for &i in order {
+            let l = &from.layers[i];
+            for &(is_glass, index, image) in &l.order {
+                if is_glass {
+                    let mut g = l.glasses[index as usize].0;
+                    if g.shape_count == 0 {
+                        continue;
+                    }
+                    g.bounds = by(g.bounds);
+                    g.clip = cut(g.clip);
+                    g.origin = [g.origin[0] + offset.x, g.origin[1] + offset.y];
+                    g.glow_pos = [g.glow_pos[0] + offset.x, g.glow_pos[1] + offset.y];
+                    g.opacity *= opacity;
+                    if g.mask == 0 {
+                        g.mask = mask;
+                    }
+                    into.order.push((true, into.glasses.len() as u32, image));
+                    // Not measured: the key belongs to the widget at full size.
+                    into.glasses.push((g, None));
+                } else {
+                    let mut s = l.shapes[index as usize];
+                    s.rect = by(s.rect);
+                    s.clip = cut(s.clip);
+                    s.color[3] *= opacity;
+                    s.color2[3] *= opacity;
+                    if s.mask == 0 {
+                        s.mask = mask;
+                    }
+                    into.order.push((false, into.shapes.len() as u32, image));
+                    into.shapes.push(s);
+                }
+            }
+        }
+    }
+}
+
 /// Marks a shape that does not care which image is bound.
 const ANY_IMAGE: ImageId = ImageId(u32::MAX);
 
@@ -247,6 +516,10 @@ pub struct Painter<'a> {
     pub opacity: f32,
     /// Inside [`Context::hidden`](crate::Context::hidden): nothing is painted.
     pub(crate) hidden: bool,
+    /// Blur of the glyphs being drawn, in pixels. Set by `text_blurred`.
+    pub(crate) text_soft: f32,
+    /// Height of text around the origin it is scaled about, 1 at rest.
+    pub(crate) text_squash: f32,
 }
 
 /// How far the edges of a mask fade out, in points. 0 is a hard edge.
@@ -281,15 +554,15 @@ impl Painter<'_> {
             kind: RRECT,
             mask: self.mask,
             power: 2.0,
-            pad: 0.0,
+            corners: 0,
         }
     }
 
-    fn push(&mut self, s: ShapeInst, image: ImageId) {
+    pub(crate) fn push(&mut self, s: ShapeInst, image: ImageId) {
         if self.hidden || (s.color[3] <= 0.0 && s.color2[3] <= 0.0) {
             return;
         }
-        let e = if s.kind == RRECT { s.soft * 2.5 } else { 0.0 } + s.stroke;
+        let e = if s.kind == RRECT || s.kind == GLYPH { s.soft * 2.5 } else { 0.0 } + s.stroke;
         let c = s.clip;
         let (x0, x1) = (s.rect[0].min(s.rect[2]) - e, s.rect[0].max(s.rect[2]) + e);
         let (y0, y1) = (s.rect[1].min(s.rect[3]) - e, s.rect[1].max(s.rect[3]) + e);
@@ -305,6 +578,7 @@ impl Painter<'_> {
         let (rad, n) = corner.resolve(r.size());
         s.radius = [rad.x * self.paint.ppp, rad.y * self.paint.ppp];
         s.power = n;
+        s.corners = corner.packed();
     }
 
     /// Adds a mask and returns its number, for [`Painter::with_mask`]. Paint
@@ -314,7 +588,8 @@ impl Painter<'_> {
     /// The new mask is combined with the painter's current mask, so content a
     /// widget masks for itself still fades at the edge of a scroll area.
     pub fn add_mask(&mut self, rect: Rect, corner: impl Into<Corner>, invert: bool, feather: Feather) -> u32 {
-        let (rad, n) = corner.into().resolve(rect.size());
+        let corner = corner.into();
+        let (rad, n) = corner.resolve(rect.size());
         let s = self.paint.ppp;
         let f = feather;
         let m = MaskInst {
@@ -324,7 +599,8 @@ impl Painter<'_> {
             invert: invert as u32 as f32,
             feather: [f.left * s, f.top * s, f.right * s, f.bottom * s],
             parent: self.mask,
-            pad: [0; 3],
+            corners: corner.packed(),
+            pad: [0; 2],
         };
         self.paint.data.masks.push(m);
         self.paint.data.masks.len() as u32
@@ -431,6 +707,16 @@ impl Painter<'_> {
         self.text_scaled(position, layout, color, 1.0, position);
     }
 
+    /// Draws text blurred by `radius` points, for text that comes into focus
+    /// or leaves it. Only the text is blurred, not what is behind it, so it
+    /// leaves no blurred box over busy content. A radius below a twentieth of
+    /// a point draws it sharp.
+    pub fn text_blurred(&mut self, position: Vec2, layout: &Rc<TextLayout>, color: Color, radius: f32) {
+        self.text_soft = (radius * self.paint.ppp).max(0.0);
+        self.text_scaled(position, layout, color, 1.0, position);
+        self.text_soft = 0.0;
+    }
+
     /// Draws text scaled around `origin`. It is rasterized close to its final
     /// size, so it stays sharp while a control grows or shrinks.
     pub fn text_scaled(
@@ -446,10 +732,17 @@ impl Painter<'_> {
             return;
         }
         let ppp = self.paint.ppp;
-        let moving = (scale - 1.0).abs() > 1e-3;
+        let squash = self.text_squash;
+        let moving = (scale - 1.0).abs() > 1e-3 || squash != 1.0;
         let want = l.font_size * ppp * scale;
+        if !want.is_finite() {
+            return;
+        }
         let px = if moving { (want * 2.0).round().max(2.0) * 0.5 } else { l.font_size * ppp };
-        let residual = if moving { want / px } else { 1.0 };
+        let px = px.min(MAX_RASTER_PX);
+        // Glyphs that are not rasterized at their final size are scaled to it.
+        let resized = moving || px == MAX_RASTER_PX;
+        let residual = if resized { want / px } else { 1.0 };
         let about_px = about * ppp;
         // Text wholly outside the clip is not rasterized at all, and glyphs
         // outside it are skipped before they reach the atlas.
@@ -471,15 +764,25 @@ impl Painter<'_> {
             // exactly where it rests and never hops by a fraction of a pixel
             // when the scale reaches 1.
             let mut rest = (pos + g.pos) * ppp;
-            rest.y = rest.y.round();
+            if squash == 1.0 {
+                rest.y = rest.y.round();
+            }
             let at = if moving { about_px + (rest - about_px) * scale } else { rest };
+            // Past any window, or not a number.
+            if !(at.x.abs() < 1e8 && at.y.abs() < 1e8) {
+                continue;
+            }
             let Some((e, o)) = self.text.glyph(g, px, at) else { continue };
-            let min = if moving { at + (o - at + e.offset) * residual } else { o + e.offset };
+            let min = if resized { at + (o - at + e.offset) * residual } else { o + e.offset };
             let max = min + e.size * residual;
             let mut s = self.base(Rect::default(), c);
-            s.rect = [min.x, min.y, max.x, max.y];
+            let flat = |y: f32| if squash == 1.0 { y } else { about_px.y + (y - about_px.y) * squash };
+            s.rect = [min.x, flat(min.y), max.x, flat(max.y)];
             s.uv = e.uv;
             s.kind = if e.color { SPRITE } else { GLYPH };
+            if !e.color && self.text_soft > 0.05 * self.paint.ppp {
+                s.soft = self.text_soft;
+            }
             self.push(s, ANY_IMAGE);
         }
     }
@@ -492,14 +795,23 @@ impl Painter<'_> {
 
     /// Draws an icon `size` points wide, centered on `center`.
     pub fn icon(&mut self, center: Vec2, size: f32, icon: Icon, color: Color) {
+        self.icon_with_stroke(center, size, icon, color, Icon::STROKE);
+    }
+
+    /// Draws an icon with lines `stroke` units wide on its 24 unit grid,
+    /// for bolder or lighter icons. [`Icon::STROKE`] is the regular weight;
+    /// filled parts grow with it.
+    pub fn icon_with_stroke(&mut self, center: Vec2, size: f32, icon: Icon, color: Color, stroke: f32) {
         if self.hidden || !Rect::from_center_size(center, Vec2::splat(size)).intersects(&self.clip) {
             return;
         }
         let c = color;
         let want = size * self.paint.ppp;
         // Even pixel sizes; small residual scale while animating.
-        let px = ((want / 2.0).round() * 2.0).max(4.0);
-        let Some(e) = self.text.icon(icon, px as u32) else { return };
+        // `max` turns NaN into the lower limit, where `clamp` would keep it.
+        #[allow(clippy::manual_clamp)]
+        let px = ((want / 2.0).round() * 2.0).max(4.0).min(MAX_RASTER_PX);
+        let Some(e) = self.text.icon(icon, px as u32, stroke) else { return };
         let at = center * self.paint.ppp;
         let mut min = at - Vec2::splat(want * 0.5);
         if (want - px).abs() < 0.51 {
@@ -536,22 +848,62 @@ impl Painter<'_> {
 
     /// Paints a glass element. It bends and blurs everything painted before
     /// it, on this layer and below.
+    ///
+    /// Inside a [`GlassContainer`](crate::widgets::container::GlassContainer)
+    /// the element is painted when the container ends, merged with the glass
+    /// near it.
     pub fn glass(&mut self, g: &Glass) {
         if self.hidden || g.presence <= 0.001 || g.shapes.is_empty() || self.opacity <= 0.001 {
             return;
         }
+        if let Some(c) = self.paint.collect.last_mut() {
+            let l = &mut self.paint.layers[self.layer];
+            let slot = l.reserve_glass();
+            c.items.push(Collected {
+                glass: g.clone(),
+                layer: self.layer,
+                slot,
+                clip: self.clip,
+                mask: self.mask,
+                opacity: self.opacity,
+                union: c.union,
+                content: l.shapes.len() as u32,
+            });
+            return;
+        }
+        if let Some(inst) = self.glass_inst(g) {
+            let l = &mut self.paint.layers[self.layer];
+            l.order.push((true, l.glasses.len() as u32, ImageId(0)));
+            l.glasses.push((inst, g.stat_key));
+        }
+    }
+
+    /// Paints `g` into a slot that [`Painter::glass`] kept free inside a
+    /// container.
+    pub(crate) fn glass_into(&mut self, slot: u32, g: &Glass) {
+        if self.hidden || g.presence <= 0.001 || g.shapes.is_empty() || self.opacity <= 0.001 {
+            return;
+        }
+        if let Some(inst) = self.glass_inst(g) {
+            self.paint.layers[self.layer].glasses[slot as usize] = (inst, g.stat_key);
+        }
+    }
+
+    /// Adds the shapes of `g` and returns its draw.
+    fn glass_inst(&mut self, g: &Glass) -> Option<GlassInst> {
         let s = self.paint.ppp;
         let m: &Material = &g.material;
         // The setting runs from clear over the preset to fully tinted.
         let setting = self.paint.glass_tint.clamp(0.0, 1.0);
         let preset = crate::theme::Theme::DEFAULT_GLASS_TINT;
-        let frost = ((setting - preset) / (1.0 - preset)).max(0.0) * m.glass_tint_response;
+        let frost = crate::theme::tint_amount(setting) * m.glass_tint_response;
+        let more_blur = ((setting - preset) / (1.0 - preset)).max(0.0) * m.glass_tint_response;
         let clear = ((preset - setting) / preset).max(0.0) * m.glass_tint_response;
         let solid_ui = if self.paint.reduce_transparency { m.glass_tint_response } else { 0.0 };
         let presence = g.presence * self.opacity;
         let start = self.paint.data.gshapes.len() as u32;
         let mut min_half = f32::MAX;
-        for sh in &g.shapes {
+        for sh in g.shapes.iter() {
             let size = sh.rect.size().max(Vec2::splat(0.5));
             let (rad, n) = sh.corner.resolve(size);
             let c = sh.rect.center();
@@ -564,7 +916,7 @@ impl Painter<'_> {
                 half: [size.x * 0.5 * s, size.y * 0.5 * s],
                 radius: [rad.x * s, rad.y * s],
                 power: n,
-                pad: 0.0,
+                corners: sh.corner.packed(),
                 tint: tint.to_array(),
             });
         }
@@ -575,31 +927,39 @@ impl Painter<'_> {
         let depth = m.depth * k;
         let refraction = m.refraction * k.max(0.35) * presence;
 
-        let d = g.darkness;
+        let d = g.darkness.unwrap_or(self.paint.dark as u32 as f32);
         let mut lo = lerp(m.light_range.0, m.dark_range.0, d);
         let mut hi = lerp(m.light_range.1, m.dark_range.1, d);
-        let solid = (solid_ui * 0.9).max(frost * 0.72);
-        let target = lerp(0.97, 0.13, d);
-        if m.tint.is_none() {
-            lo *= 1.0 - 0.05 * clear;
-            hi = lerp(hi, 1.0, 0.25 * clear);
-        }
-        // The frost setting moves from clear to fully tinted.
+        let mut slope = lerp(m.range_slope.0, m.range_slope.1, d);
+        let (asked, gentle) = (slope, slope > 0.0 && slope < hi - lo);
+        let mut even = 0.0;
+        // The setting moves towards fully tinted, reduced transparency almost
+        // to a solid surface.
         if m.tint.is_none() || m.tint_follow > 0.5 {
-            lo = lerp(lo, target, solid);
+            lo = lerp(lo, lerp(TINTED_LIGHT.0, TINTED_DARK.0, d), frost);
+            hi = lerp(hi, lerp(TINTED_LIGHT.1, TINTED_DARK.1, d), frost);
+            slope *= 1.0 - frost;
+            let solid = solid_ui * 0.9;
+            lo = lerp(lo, lerp(0.97, 0.13, d), solid);
             hi = lerp(hi, lerp(1.0, 0.18, d), solid);
+            slope *= 1.0 - solid;
+            // A slope below the range evens out with the range.
+            even = frost.max(solid);
         }
-        let blur = m.blur * (1.0 + frost * 1.5) * (1.0 - 0.62 * clear) + 12.0 * solid_ui;
+        // 0 stands for an even rise. A steeper slope never falls below that.
+        let range = hi - lo;
+        let slope = if gentle { lerp(asked, range, even) } else { slope.max(range) };
+        let blur = m.blur * (1.0 + more_blur * 1.5) * (1.0 - 0.62 * clear) + 12.0 * solid_ui;
         let bounds = g.bounds();
         let grow = m.shadow_radius * 2.0 + m.shadow_y.abs() + 3.0;
         let shadow = (m.shadow * (1.0 + g.shadow_boost)).min(0.6);
         // Stronger edges, except on glass that has no edge at all.
         let hc = if self.paint.increase_contrast && m.rim > 0.0 { 0.5 } else { 0.0 };
         let c = bounds.center();
-        // The light of a press covers small controls and stays a spot on
-        // large ones.
+        // The light of a press covers small controls and is a fainter spot on
+        // wide ones, measured on iOS 27 from 48 to 340 points.
         let (glow_at, glow) = g.glow.unwrap_or((c, 0.0));
-        let glow_radius = (bounds.width().max(bounds.height()) * 0.5).clamp(22.0, 70.0);
+        let glow = glow * 1.7 * (115.0 / bounds.width().max(bounds.height()).max(1.0)).min(1.0);
         let inst = GlassInst {
             bounds: self.px(bounds.expand(grow + g.fuse * 0.3)),
             clip: self.px(self.clip),
@@ -618,7 +978,7 @@ impl Painter<'_> {
             opacity: presence,
             face_lo: lo,
             face_hi: hi,
-            saturation: m.saturation,
+            saturation: m.saturation * lerp(1.0, lerp(TINTED_COLOR.0, TINTED_COLOR.1, d), frost),
             light_bend: g.light_bend,
             rim: (m.rim * lerp(1.0, 0.72, d)).min(1.0),
             rim_width: m.rim_width * s.max(1.0),
@@ -637,11 +997,60 @@ impl Painter<'_> {
             shadow_tint: m.shadow_tint,
             glow_pos: [glow_at.x * s, glow_at.y * s],
             glow: glow * presence,
-            glow_radius: glow_radius * s,
+            glow_radius: 73.0 * s,
+            edge_sides: m.edge_sides,
+            face_slope: slope,
+            across: m.across_dispersion,
+            shadow_hollow: m.shadow_hollow,
             interior: [0.0; 4],
         };
-        let l = &mut self.paint.layers[self.layer];
-        l.order.push((true, l.glasses.len() as u32, ImageId(0)));
-        l.glasses.push((inst, g.stat_key));
+        Some(inst)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::text::TextEngine;
+
+    #[test]
+    fn content_painted_after_a_mark_is_scaled_with_its_clip_and_masks() {
+        let mut paint = Paint::default();
+        paint.begin(2.0);
+        paint.ensure_layer(0);
+        let mut text = TextEngine::new();
+        let before = Rect::from_min_size(vec2(0.0, 0.0), vec2(10.0, 10.0));
+        let after = Rect::from_min_size(vec2(100.0, 100.0), vec2(40.0, 20.0));
+        fn painter<'a>(paint: &'a mut Paint, text: &'a mut TextEngine) -> Painter<'a> {
+            Painter {
+                paint,
+                text,
+                layer: 0,
+                clip: Rect::from_min_size(vec2(0.0, 0.0), vec2(400.0, 400.0)),
+                mask: 0,
+                opacity: 1.0,
+                hidden: false,
+                text_soft: 0.0,
+                text_squash: 1.0,
+            }
+        }
+        painter(&mut paint, &mut text).fill(before, 2.0, Color::WHITE);
+        let mark = paint.mark(0);
+        let mut p = painter(&mut paint, &mut text);
+        let mask = p.add_mask(after, 4.0, false, Feather::default());
+        p.mask = mask;
+        p.fill(after, 4.0, Color::WHITE);
+        let radius = paint.layers[0].shapes[1].radius;
+        let mask_radius = paint.data.masks[mask as usize - 1].radius;
+        // Half the size around (100, 100) points, which lands on (20, 30).
+        paint.transform_since(mark, vec2(200.0, 200.0), vec2(40.0, 60.0), 0.5);
+        let shapes = &paint.layers[0].shapes;
+        assert_eq!(shapes[0].rect, [0.0, 0.0, 20.0, 20.0], "paint before the mark stays");
+        assert_eq!(shapes[1].rect, [40.0, 60.0, 80.0, 80.0]);
+        assert_eq!(shapes[1].radius, radius.map(|r| r * 0.5));
+        assert_eq!(shapes[1].clip, [-60.0, -40.0, 340.0, 360.0]);
+        let m = &paint.data.masks[mask as usize - 1];
+        assert_eq!(m.rect, [40.0, 60.0, 80.0, 80.0]);
+        assert_eq!(m.radius, mask_radius.map(|r| r * 0.5));
     }
 }

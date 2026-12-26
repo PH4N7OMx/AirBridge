@@ -42,7 +42,7 @@ Drag to move, scroll to resize and press **Esc** to restore the previous window.
 The receiver also restores the window when the stream ends.
 
 The receiver window is drawn on the GPU (wgpu: DirectX 12 or Vulkan, with the WARP
-software adapter as a fallback) by a locally patched copy of rust-glass 0.4.0 in
+software adapter as a fallback) by a locally patched copy of rust-glass 0.5.0 in
 `crates/rust-glass`, a Liquid Glass style UI framework. The page background is the plain
 macOS window color; glass is kept on the controls that float over content: one toolbar
 group (View, Settings, More), its menus and the settings sheet. Over video the controls
@@ -195,7 +195,7 @@ close AirBridge and stop any phone stream before running it.
 - CPAL 0.17.3: https://github.com/RustAudio/cpal — Apache-2.0.
 - Tokio: https://github.com/tokio-rs/tokio — MIT.
 - windows and windows-sys: https://github.com/microsoft/windows-rs — MIT OR Apache-2.0.
-- rust-glass 0.4.0: https://github.com/MasterKPG/rust-glass — MIT OR Apache-2.0;
+- rust-glass 0.5.0: https://github.com/MasterKPG/rust-glass — MIT OR Apache-2.0;
   source and licenses included in `crates/rust-glass`, with local fixes (function keys,
   AltGr text input, image updates in place, window class name, task bar icon,
   software adapter fallback, external GPU images and presentation timing).

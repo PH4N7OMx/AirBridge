@@ -31,6 +31,10 @@ pub enum Key {
     Char(char),
 }
 
+/// How far, in points, a press may wander and still count as a tap, a double
+/// click or a long press instead of a drag.
+pub(crate) const SLOP: f32 = 6.0;
+
 /// Modifier keys held during a key press.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Modifiers {
@@ -51,16 +55,25 @@ pub enum Event {
     PointerMoved(Vec2),
     /// The pointer left the window.
     PointerLeft,
-    /// The primary button or a touch went down.
+    /// The primary button went down.
     PointerDown,
+    /// A touch went down. It acts as [`Event::PointerDown`] and marks the press
+    /// as a touch in [`Input::touch`].
+    TouchDown,
     /// The primary button or a touch went up.
     PointerUp,
+    /// The system took the press away, such as a touch that became a gesture
+    /// of the system. The press ends without a click.
+    PointerCancel,
     /// The secondary button went down.
     SecondaryDown,
     /// The wheel or touchpad scrolled by this many points.
     Scroll(Vec2),
     /// A key was pressed.
     Key(Key),
+    /// A key is held and repeats. Widgets see it like a press, but it clicks
+    /// no button.
+    KeyRepeat(Key),
     /// Text was typed.
     Text(String),
     /// The modifier keys changed.
@@ -106,6 +119,8 @@ pub struct Input {
     pub double_clicked: bool,
     /// Where the last press started.
     pub press_origin: Vec2,
+    /// The last press came from a touch screen.
+    pub touch: bool,
     /// Wheel movement this frame. Shift turns vertical movement sideways.
     pub scroll: Vec2,
     /// Keys pressed this frame. Widgets remove the ones they handle with
@@ -119,6 +134,12 @@ pub struct Input {
     pub focused: bool,
     /// Text an input method is composing. Persists across frames.
     pub preedit: Option<Preedit>,
+    /// Keys that went down this frame, without those that repeat.
+    fresh: Vec<Key>,
+    /// The press of the frame before ended without a click.
+    pub(crate) cancelled: bool,
+    /// The pointer left the window during a press.
+    pub(crate) left: bool,
     last_press: f64,
     /// A press and its release in the same frame: the release waits one frame.
     deferred_up: bool,
@@ -139,6 +160,8 @@ impl Input {
         self.double_clicked = false;
         self.scroll = Vec2::ZERO;
         self.keys.clear();
+        self.fresh.clear();
+        self.cancelled = false;
         self.text.clear();
         if std::mem::take(&mut self.deferred_up) {
             self.released = true;
@@ -153,16 +176,20 @@ impl Input {
                     self.pointer = Some(*p);
                 }
                 Event::PointerLeft => {
-                    if !self.down {
+                    if self.down {
+                        self.left = true;
+                    } else {
                         self.pointer = None;
                     }
                 }
-                Event::PointerDown => {
+                Event::PointerDown | Event::TouchDown => {
+                    self.touch = matches!(e, Event::TouchDown);
                     self.pressed = true;
                     self.down = true;
+                    self.left = false;
                     let p = self.pointer.unwrap_or(vec2(-1.0, -1.0));
                     self.double_clicked =
-                        time - self.last_press < 0.35 && (p - self.press_origin).length() < 5.0;
+                        time - self.last_press < 0.35 && (p - self.press_origin).length() < SLOP;
                     self.last_press = if self.double_clicked { -10.0 } else { time };
                     self.press_origin = p;
                 }
@@ -174,9 +201,14 @@ impl Input {
                         self.down = false;
                     }
                 }
+                Event::PointerCancel => self.cancel(),
                 Event::SecondaryDown => self.secondary_clicked = true,
                 Event::Scroll(d) => self.scroll += *d,
-                Event::Key(k) => self.keys.push((*k, self.modifiers)),
+                Event::Key(k) => {
+                    self.fresh.push(*k);
+                    self.keys.push((*k, self.modifiers));
+                }
+                Event::KeyRepeat(k) => self.keys.push((*k, self.modifiers)),
                 Event::Text(t) => self.text.push_str(t),
                 Event::Paste(t) => self.text.push_str(t),
                 Event::Preedit(t, c) => {
@@ -186,9 +218,10 @@ impl Input {
                 Event::Modifiers(m) => self.modifiers = *m,
                 Event::Focus(f) => {
                     self.focused = *f;
+                    // The release goes to another window: what was held is
+                    // let go, not clicked.
                     if !*f && self.down {
-                        self.down = false;
-                        self.released = true;
+                        self.cancel();
                     }
                 }
             }
@@ -199,6 +232,14 @@ impl Input {
         }
     }
 
+    /// Ends the press without a release, so nothing is clicked.
+    fn cancel(&mut self) {
+        self.down = false;
+        self.pressed = false;
+        self.deferred_up = false;
+        self.cancelled = true;
+    }
+
     /// Another frame is needed to deliver everything.
     pub(crate) fn pending(&self) -> bool {
         self.deferred_up
@@ -207,6 +248,13 @@ impl Input {
     /// Returns `true` if `key` was pressed this frame and no widget took it.
     pub fn key(&self, key: Key) -> bool {
         self.keys.iter().any(|x| x.0 == key)
+    }
+
+    /// Like [`Input::key`], but only for a key that went down this frame, not
+    /// one that is held and repeats. For what must happen once per press,
+    /// such as the click of a button.
+    pub fn key_once(&self, key: Key) -> bool {
+        self.key(key) && self.fresh.contains(&key)
     }
 
     /// Returns `true` if `key` was pressed this frame, and removes it so
@@ -229,6 +277,25 @@ mod tests {
         assert!(i.pressed && i.down && !i.released && i.pending());
         i.begin(&[], 0.016);
         assert!(!i.pressed && !i.down && i.released);
+    }
+
+    #[test]
+    fn losing_the_window_ends_a_press_without_a_release() {
+        for end in [Event::Focus(false), Event::PointerCancel] {
+            let mut i = Input::new();
+            i.begin(&[Event::PointerMoved(vec2(1.0, 1.0)), Event::PointerDown], 0.0);
+            i.begin(&[end], 0.016);
+            assert!(!i.down && !i.released && i.cancelled);
+        }
+    }
+
+    #[test]
+    fn a_held_key_is_pressed_once() {
+        let mut i = Input::new();
+        i.begin(&[Event::Key(Key::Enter)], 0.0);
+        assert!(i.key(Key::Enter) && i.key_once(Key::Enter));
+        i.begin(&[Event::KeyRepeat(Key::Enter)], 0.1);
+        assert!(i.key(Key::Enter) && !i.key_once(Key::Enter));
     }
 
     #[test]

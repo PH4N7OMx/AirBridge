@@ -10,7 +10,7 @@ use crate::material::Corner;
 use crate::paint::Feather;
 use crate::text::{TextStyle, Weight};
 use crate::ui::{Ui, Widget};
-use crate::widgets::thumb::{drag_target, load_thumb, store_thumb, thumb_glass, thumb_rect};
+use crate::widgets::thumb::{FOLLOW, drag_target, load_thumb, store_thumb, thumb_glass, thumb_rect};
 
 /// Pick one of a few options. The selected label is drawn inside the thumb and
 /// seen through it, so it bends and splits at the rim while the thumb moves.
@@ -61,7 +61,11 @@ impl Widget for Segmented<'_> {
         let k = self.scale;
         let h = 34.0 * k;
         let font = 12.8 * k;
-        let n = self.labels.len().max(1);
+        if self.labels.is_empty() {
+            let h = 34.0 * self.scale;
+            return ui.allocate_response(vec2(self.width.unwrap_or(0.0), h), Sense::Hover);
+        }
+        let n = self.labels.len();
         let quiet = TextStyle::new(font).weight(Weight::Medium);
         let loud = TextStyle::new(font).weight(Weight::Semibold);
         let texts: Vec<_> =
@@ -72,14 +76,31 @@ impl Widget for Segmented<'_> {
         } else {
             natural.iter().cloned().fold(0.0, f32::max) * n as f32
         };
-        let w = self.width.unwrap_or(total).min(ui.available_width().max(60.0));
-        let mut widths: Vec<f32> =
+        // The layout may offer less than the control asks for: the segments
+        // share what it gets, and labels that do not fit end in an ellipsis.
+        // Each label may end in an ellipsis after its first letter.
+        let least: f32 =
+            self.labels.iter().map(|l| ui.text_min_width(l, &loud.truncate(0.0)) + 24.0 * k).sum();
+        let size = vec2(self.width.unwrap_or(total), h);
+        let rect = ui.allocate_min(size, vec2(least.min(size.x), h));
+        let id = ui.next_id();
+        let mut r = ui.interact(id, rect, Sense::Drag);
+        let w = r.rect.width();
+        let widths: Vec<f32> =
             if self.fit { natural.iter().map(|x| x * w / total).collect() } else { vec![w / n as f32; n] };
-        if widths.is_empty() {
-            widths.push(w);
-        }
-        let mut r = ui.allocate_response(vec2(w, h), Sense::Drag);
-        ui.ctx.focusable(r.id);
+        let texts: Vec<_> = texts
+            .into_iter()
+            .enumerate()
+            .map(|(i, t)| {
+                let room = widths.get(i).copied().unwrap_or(w) - 12.0 * k;
+                if t.1.size.x <= room + 0.5 {
+                    return t;
+                }
+                let label = self.labels[i];
+                (ui.layout_text(label, &quiet.truncate(room)), ui.layout_text(label, &loud.truncate(room)))
+            })
+            .collect();
+        ui.focusable(r.id);
         let rect = r.rect;
         let mut x = rect.min.x;
         let cells: Vec<Rect> = widths
@@ -93,11 +114,11 @@ impl Widget for Segmented<'_> {
 
         let before = *self.selected;
         *self.selected = before.min(n - 1);
-        let mut d = load_thumb(ui.ctx, r.id);
         let ox = rect.min.x;
         let first = cells[0].center().x - ox;
         let last = cells[n - 1].center().x - ox;
-        let dragged = drag_target(ui.ctx, r.id, &r, ox, d.pos.value, first, last, 8.0 * k);
+        let mut d = load_thumb(ui.ctx, r.id, (first, last), n);
+        let drag = drag_target(ui.ctx, r.id, &r, ox, d.pos.value, first, last, 8.0 * k);
         let nearest = |x: f32| {
             (0..n)
                 .min_by(|a, b| {
@@ -109,8 +130,7 @@ impl Widget for Segmented<'_> {
         };
         if r.released {
             let p = r.pointer.map_or(d.pos.value + ox, |p| p.x);
-            let moved = (p - ui.ctx.input.press_origin.x).abs() > 4.0;
-            *self.selected = if moved {
+            *self.selected = if drag.moved {
                 nearest(d.pos.value)
             } else {
                 cells.iter().position(|c| p >= c.min.x && p < c.max.x).unwrap_or(nearest(p - ox))
@@ -140,18 +160,18 @@ impl Widget for Segmented<'_> {
         r.changed = before != *self.selected;
 
         let sel = *self.selected;
-        let target = dragged.unwrap_or(cells[sel].center().x - ox);
+        let target = drag.target.unwrap_or(cells[sel].center().x - ox);
         // Interpolate the resting width while travelling between cells.
         let hover_cell = nearest(target);
-        let cell_w = ui.ctx.animate(r.id.with("w"), cells[hover_cell].width(), Tuning::SMOOTH);
+        let share = cells[hover_cell].width() / rect.width().max(1.0);
+        let cell_w = ui.ctx.animate(r.id.with("w"), share, Tuning::SMOOTH) * rect.width();
         // The thumb sits half a point inside the track, rounded to whole
         // pixels so the snapped thumb has the same gap above and below.
         let ppp = ui.ctx.pixels_per_point;
         let inset = (0.5 * k * ppp).round().max(1.0) / ppp;
         let rest = vec2(cell_w, h - 2.0 * inset);
-        let lifted = vec2(cell_w * 1.07 + 4.0 * k, h * 1.34);
-        let follow =
-            if dragged.is_some() && !r.pressed { Tuning::new(0.13, 0.9) } else { Tuning::new(0.36, 0.80) };
+        let lifted = vec2(cell_w * 1.07 + 2.8 * k, h * 1.34 - 1.2 * k);
+        let follow = if drag.target.is_some() && !r.pressed { FOLLOW } else { Tuning::new(0.36, 0.80) };
         if r.changed && d.lift.value < 0.3 {
             // A tap: hop into the lens for the trip.
             d.lift.value = 0.31;
@@ -161,9 +181,9 @@ impl Widget for Segmented<'_> {
 
         let thumb = thumb_rect(ui.ctx, vec2(ox + d.pos.value, rect.center().y), &f);
         let lift = f.lift.clamp(0.0, 1.0);
-        let knob =
-            self.knob.unwrap_or(if ui.surface.darkness() > 0.5 { Color::gray(0.42) } else { Color::WHITE });
-        let track_c = self.track.unwrap_or(ui.surface.fill_color());
+        let (track_c, own) = ui.surface.segment_colors();
+        let track_c = self.track.unwrap_or(track_c);
+        let knob = self.knob.unwrap_or(own);
         let text_c = Color::BLACK.lerp(Color::WHITE, ui.surface.darkness());
         let quiet_c = ui.surface.secondary_color().fade(0.78);
         // The face is painted as a separate platter below the labels, so the
@@ -171,21 +191,27 @@ impl Widget for Segmented<'_> {
         let mut glass = thumb_glass(ui.ctx, thumb, &f, knob, k);
         glass.material.tint = None;
         glass.material.blur = 0.0;
-        glass.material.refraction *= 0.72;
-        glass.material.depth *= 0.55;
-        glass.material.dispersion *= 0.06;
-        glass.material.dark_edge *= 0.10;
-        glass.material.inner_glow *= 1.9;
-        glass.material.shadow *= 0.48;
-        glass.material.shadow_radius *= 1.0 + 0.7 * lift;
-        glass.material.shadow_y *= 1.0 + 0.9 * lift;
-        glass.material.shadow_tint *= 0.3;
+        glass.material.refraction *= 0.83;
+        glass.material.depth *= 0.70;
+        glass.material.dispersion = 0.01 * lift;
+        glass.material.rim = 1.0;
+        glass.material.edge_sides = 0.0;
+        glass.material.dark_edge *= 0.115;
+        glass.material.inner_glow *= 2.7;
+        glass.material.inner_shadow = 0.09 * lift;
+        glass.material.shadow *= lerp(0.17, 0.54, lift);
+        glass.material.shadow_radius *= 1.0 + 0.84 * lift;
+        glass.material.shadow_y *= 1.0 + 0.23 * lift;
+        glass.material.shadow_tint = 0.285 * lift;
+        glass.material.shadow_hollow = 0.0;
         glass.material.saturation = 1.0;
         glass.material.light_range.0 = 0.0;
         glass.material.dark_range.0 = 0.0;
         let grow = 1.0 + 0.15 * lift;
-        // How much of the platter stays under the lifted lens.
-        let clear = lerp(0.68, 0.92, ui.ctx.theme.tint_above_default());
+        // How much of the platter stays under the lifted lens. In the dark
+        // appearance iOS 27 leaves none: the lens is as dark as the track.
+        let dark = if self.knob.is_some() { 0.0 } else { ui.surface.darkness() };
+        let clear = lerp(0.68 * (1.0 - dark), 0.92, ui.ctx.theme.tint_amount());
 
         let mut p = ui.painter();
         p.fill(rect, Corner::Capsule, track_c);

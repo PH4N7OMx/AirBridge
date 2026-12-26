@@ -28,7 +28,7 @@ impl Image {
 
 impl Widget for Image {
     fn ui(self, ui: &mut Ui) -> Response {
-        let r = ui.allocate_response(self.size, Sense::Hover);
+        let r = ui.allocate_response_min(self.size, self.size, Sense::Hover);
         ui.painter().image(r.rect, self.corner, self.id, rect(0.0, 0.0, 1.0, 1.0), Color::WHITE);
         r
     }

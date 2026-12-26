@@ -36,9 +36,11 @@ impl<'a> Collapsing<'a> {
         }
         let mut s: State = ui.ctx.try_get(id).unwrap_or(State { open: self.open, h: 0.0 });
         let w = ui.available_width();
-        let rect = ui.allocate(vec2(w, 30.0));
+        let title =
+            ui.text_min_width(self.title, &TextStyle::new(ui.ctx.theme.body_size).weight(Weight::Semibold));
+        let rect = ui.allocate_min(vec2(w, 30.0), vec2(title + 30.0, 30.0));
         let r = ui.interact(id, rect, Sense::Click);
-        ui.ctx.focusable(id);
+        ui.focusable(id);
         if r.clicked {
             s.open = !s.open;
         }
@@ -50,7 +52,7 @@ impl<'a> Collapsing<'a> {
         }
         let t = ui.ctx.animate_bool(id.with("t"), s.open, Tuning::new(0.40, 0.84));
         let st = TextStyle::new(ui.ctx.theme.body_size).weight(Weight::Semibold);
-        let l = ui.layout_text(self.title, &st);
+        let l = ui.layout_text(self.title, &st.truncate(rect.width() - 22.0));
         let c = ui.surface.text_color();
         let cc = ui.surface.secondary_color();
         let m = vec2(rect.min.x + 8.0, rect.center().y);
