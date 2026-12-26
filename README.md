@@ -11,7 +11,7 @@
 
 <p align="center">
   <strong><a href="https://github.com/PH4N7OMx/AirBridge/releases">Download for Windows</a></strong>
-  &nbsp; · &nbsp; <a href="docs/releases/v0.2.0.md">What’s new in v0.2.0</a>
+  &nbsp; · &nbsp; <a href="docs/releases/v0.2.1.md">What’s new in v0.2.1</a>
   &nbsp; · &nbsp; <a href="#troubleshooting">Troubleshooting</a>
 </p>
 
