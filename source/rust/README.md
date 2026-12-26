@@ -145,7 +145,7 @@ and pkgconf build tools into the ignored `tools` directory. Subsequent setup run
 verify the cached SDK against its recipe fingerprint and DLL checksums.
 
 libclang 18.1.1 is a build tool installed locally under `tools`; it is not shipped.
-`source/build.ps1` runs Cargo with path remapping and copies the Rust executable and five codec DLLs to the package root.
+`source/build.ps1` runs Cargo with path remapping and places the five codec DLLs beside AirBridge.exe in both `target/release` and the package root.
 Version tags trigger `../../.github/workflows/release.yml`, which builds packages
 and creates a regular, unpublished release draft using `docs/releases/vX.Y.Z.md`. Add the matching notes before tagging. Local packaging uses
 `../../scripts/Prepare-Release.ps1` (PowerShell 7; `-Installer` also needs Inno Setup).
@@ -154,7 +154,7 @@ files containing the current build machine's profile, workspace or hostname.
 
 After setup, run `cargo build --release --locked` in `source/rust` to build
 `target/release/AirBridge.exe`. The workspace configuration in `.cargo/config.toml`
-provides the SDK and libclang paths. Running tests also needs the codec DLLs on PATH.
+provides the SDK and libclang paths. Cargo alone does not copy the codec DLLs. For a standalone build, use `source/build.ps1`. For direct Cargo builds and tests, add the codec DLLs to PATH.
 
 ```powershell
 $env:PATH = "$PWD/vendor/ffmpeg-airbridge-9.0.2/bin;$env:PATH"
